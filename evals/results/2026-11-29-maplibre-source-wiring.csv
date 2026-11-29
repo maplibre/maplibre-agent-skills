@@ -1,0 +1,635 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+implicit — custom style layers invisible against hosted tiles,skills/maplibre-source-wiring/SKILL.md,"I'm using a hosted tile provider's style URL and everything looks great. But when I try to write my own custom style against the same tile source, none of my layers show up.
+","When a provider’s pre-built style works but a style you write against the same source draws nothing, the most common cause is that the style’s **`source-layer` names don’t match the tile schema**. With a vector source the layer name is required; a typo or a name from a different schema silently produces an empty layer.
+
+### Quick fix checklist
+
+1. **Add the source with `url` (TileJSON) if it’s available**  
+   ```js
+   map.addSource('provider', {
+     type: 'vector',
+     url: 'https://example.com/tileset.json'   // TileJSON endpoint
+   });
+   ```
+   *Using `url` pulls the correct `minzoom`/`maxzoom`, bounds, and the `vector_layers` list automatically.*
+
+2. **Inspect the TileJSON for the exact `source-layer` names**  
+   Open the TileJSON URL in a browser or fetch it with `curl`. Look at the `vector_layers` array; each entry has a `id` field – that is the exact string you must use in every style layer that reads from this source.
+
+   ```json
+   ""vector_layers"": [
+     { ""id"": ""transportation"", ""minzoom"": 5, ""maxzoom"": 14, ... },
+     { ""id"": ""water"",          ""minzoom"": 0, ""maxzoom"": 14, ... },
+     ...
+   ]
+   ```
+
+3. **Write your style layers using those exact IDs**  
+   ```js
+   map.addLayer({
+     id: 'my-roads',
+     type: 'line',
+     source: 'provider',
+     'source-layer': 'transportation',   // must match TileJSON exactly
+     paint: { 'line-color': '#ff6600', 'line-width': 2 }
+   });
+   ```
+
+4. **Insert your layers below the first symbol (label) layer**  
+   If you add layers after everything else they will sit on top of the basemap labels and may appear to “hide” the map. Find the first symbol layer programmatically and use it as the insertion point:
+
+   ```js
+   const firstSymbol = map.getStyle().layers.find(l => l.type === 'symbol').id;
+   map.addLayer(myLayer, firstSymbol);   // inserts just before labels
+   ```
+
+5. **Confirm CORS and asset URLs**  
+   - The TileJSON, glyphs, and sprite URLs must all return `Access-Control-Allow-Origin:*` (or your domain).  
+   - If any of those requests fail, the map may still show the raster base but your custom layers will be invisible.
+
+6. **If you were using a hand-wired `tiles` array, add the zoom range**  
+   ```js
+   map.addSource('provider', {
+     type: 'vector',
+     tiles: ['https://example.com/tiles/{z}/{x}/{y}.pbf'],
+     minzoom: 0,
+     maxzoom: 14
+   });
+   ```
+   Missing `minzoom`/`maxzoom` makes MapLibre request zoom levels the tileset doesn’t have, which can cause tiles to disappear as you zoom.
+
+### TL;DR
+
+* Use the provider’s TileJSON (`url`) so MapLibre knows the source-layer list.  
+* Pull the exact `source-layer` IDs from that TileJSON and use them verbatim in every style layer.  
+* Add your layers before the first `symbol` layer to keep labels visible.  
+* Verify CORS on the TileJSON, glyphs, and sprite endpoints.
+
+Once the `source-layer` names line up and the layers are inserted in the right order, your custom style will render on top of the same tile source that the hosted style uses.",PASS,1.00,,All assertions passed,
+anti-pattern — addLayer covering basemap labels,skills/maplibre-source-wiring/SKILL.md,"I added my GeoJSON data layer with map.addLayer() and it shows up, but it's drawn on top of all the street names and labels. How do I fix the layer order?
+","In MapLibre the layers are painted **bottom-to-top** in the order they appear in the style.  
+When you call `map.addLayer()` without a second argument the new layer is appended **above everything**, so it will cover the street-name `symbol` layers that are normally on top.
+
+The fix is to add (or move) your layer **before the first symbol layer** in the style.  
+You can do that either by hard-coding the known symbol-layer id (e.g. `""road-label""`), or – and this is safer – by finding the first layer whose `type` is `""symbol""` at runtime and using that id as the *before* argument.
+
+### 1. Find the first symbol layer id
+
+```js
+function getFirstSymbolLayerId() {
+  const layers = map.getStyle().layers;
+  for (const l of layers) {
+    if (l.type === 'symbol') {
+      return l.id;          // the first symbol layer in the style
+    }
+  }
+  // fallback – if there is no symbol layer, just return null
+  return null;
+}
+```
+
+### 2. Add your GeoJSON source (once)
+
+```js
+map.addSource('my-data', {
+  type: 'geojson',
+  data: myGeojson   // or a URL
+});
+```
+
+### 3. Add the layer **below** the labels
+
+```js
+const beforeId = getFirstSymbolLayerId();   // may be null
+
+map.addLayer({
+  id: 'my-data-fill',
+  type: 'fill',
+  source: 'my-data',
+  paint: {
+    'fill-color': '#ff6600',
+    'fill-opacity': 0.4
+  }
+}, beforeId);   // <-- second argument tells MapLibre where to insert
+```
+
+If `beforeId` is `null` the layer will be added at the top (the same as before), but with a typical basemap there will always be at least one `symbol` layer, so the insertion works.
+
+### 4. (Optional) Move an existing layer later
+
+If the layer is already on the map you can reposition it with `moveLayer`:
+
+```js
+if (beforeId) {
+  map.moveLayer('my-data-fill', beforeId);
+}
+```
+
+### Why this works
+
+* `addLayer(layer, beforeId)` inserts the new layer **just before** the layer whose id you pass.  
+* By targeting the first `symbol` layer you guarantee that all subsequent symbol layers (street names, place labels, POI icons, etc.) stay on top of your data.  
+* Because you discover the symbol-layer id programmatically, the code works with any style (OpenMapTiles, MapLibre-GL-JS default, custom style, etc.) without hard-coding a specific label layer name.
+
+That’s all you need—once the layer is inserted before the first symbol layer, the street names and other labels will render on top of your GeoJSON data.",PASS,1.00,,All assertions passed,
+explicit — TileJSON url vs hand-wired tiles template,skills/maplibre-source-wiring/SKILL.md,"In a MapLibre vector source, should I use the `url` field pointing at a TileJSON endpoint, or just put the {z}/{x}/{y} template straight into the `tiles` array? My tile server offers both.
+","Use the **`url`** field whenever the server provides a TileJSON endpoint.
+
+**Why `url` is preferred**
+
+| What you get | Why it matters |
+|--------------|----------------|
+| **Tile URL template** is read from the TileJSON automatically. | No need to duplicate the template in your style. |
+| **Zoom range (`minzoom` / `maxzoom`)**, bounds, attribution, and (for vector tiles) the list of `vector_layers` are supplied. | MapLibre knows which zoom levels actually exist, so it won’t request empty tiles outside the range. |
+| **Source-layer names** are exposed in the TileJSON (`vector_layers`). | You can look them up directly to set `source-layer` correctly, avoiding silent “nothing draws” bugs. |
+| **Future changes** to the tile service (e.g., a different template or added layers) are reflected automatically when the TileJSON is updated. | Your style stays in sync without code changes. |
+
+**When you would use `tiles` instead**
+
+* The server does **not** expose a TileJSON document (e.g., a raw raster tile service that only gives you a URL pattern).  
+* You need to supply the metadata yourself (`minzoom`, `maxzoom`, `attribution`, etc.) because MapLibre otherwise assumes defaults (`maxzoom: 22`, no bounds).
+
+**Example**
+
+```json
+{
+  ""type"": ""vector"",
+  ""url"": ""https://example.com/tileset/tiles.json""
+}
+```
+
+If you must hand-wire the template, remember to add the missing metadata:
+
+```json
+{
+  ""type"": ""vector"",
+  ""tiles"": [""https://example.com/tiles/{z}/{x}/{y}.pbf""],
+  ""minzoom"": 0,
+  ""maxzoom"": 14,
+  ""attribution"": ""© Example Tiles""
+}
+```
+
+**Bottom line:**  
+*Prefer `url` to a TileJSON endpoint; fall back to `tiles` only when no TileJSON is available.*",PASS,1.00,,All assertions passed,
+"negative — unrelated question, expression syntax",skills/maplibre-source-wiring/SKILL.md,"How do I color my circle layer based on a numeric population property, so bigger values are darker?
+","Use an **interpolate** expression on the `circle-color` paint property.  
+The expression maps the numeric `population` property to a color ramp – low values get a light shade and high values a darker one.
+
+```js
+map.addLayer({
+  id: 'cities',
+  type: 'circle',
+  source: 'my-data',          // whatever source you added
+  'source-layer': 'cities',   // only needed for vector sources
+  paint: {
+    // radius (optional) – you can also scale this by population
+    'circle-radius': [
+      'interpolate',
+      ['linear'],
+      ['get', 'population'],
+      0,    2,      // 0 people → radius 2 px
+      1000, 4,
+      10000, 8,
+      100000, 12
+    ],
+
+    // color – larger populations become darker
+    'circle-color': [
+      'interpolate',
+      ['linear'],
+      ['get', 'population'],
+      0,      '#ffeda0',   // light yellow
+      1000,   '#feb24c',
+      10000,  '#fd8d3c',
+      50000,  '#fc4e2a',
+      100000, '#e31a1c',   // dark red
+      500000, '#b10026'    // darkest
+    ],
+
+    // optional outline
+    'circle-stroke-color': '#fff',
+    'circle-stroke-width': 1
+  }
+});
+```
+
+**Explanation**
+
+| Part | What it does |
+|------|--------------|
+| `['get', 'population']` | Reads the numeric `population` property from each feature. |
+| `['interpolate', ['linear'], …]` | Creates a smooth linear mapping from the property value to the output (color or radius). |
+| The series of *stop* pairs (`value, color`) | Define the color ramp. Add or adjust stops to fit your data range. |
+| Larger `population` → later stops → darker colors | Because the stops are ordered from light to dark, higher values map to the darker shades. |
+
+You can tweak the colors, stops, or use a different color scale (e.g., blues) by replacing the hex values. The same pattern works for any numeric property you want to visualize.",PASS,1.00,,All assertions passed,
+explicit — naming published tile schemas and their doc URLs,skills/maplibre-source-wiring/SKILL.md,"I'm writing style layers against an unfamiliar vector tile source and need to know the possible source-layer names. What are the major published vector tile schemas I should check, and where are their layer lists documented?
+","Below are the three most widely-used, publicly documented vector-tile schemas. Each one publishes a definitive list of the **source-layer names** (and often the attribute fields) that appear in the TileJSON `vector_layers` array, so you can match your style’s `source-layer` values to the correct names.
+
+| Schema | Typical use / ecosystem | Where the layer list is published |
+|--------|------------------------|-----------------------------------|
+| **OpenMapTiles** | General-purpose, high-detail OSM-derived basemap. The de-facto standard for many community styles and for tippecanoe/Planetiler pipelines. | <https://openmaptiles.org/schema/> – the “Layers” page enumerates every source-layer (e.g., `transportation`, `water`, `landuse`, `poi`, …) and shows the fields each layer contains. |
+| **Shortbread** | Minimal, interoperable schema designed to be vendor-agnostic. Good when you want a small, well-defined set of layers for custom apps. | <https://shortbread-tiles.org/> – the documentation includes a “Layer list” section that lists all source-layer names (e.g., `roads`, `water`, `buildings`, `places`) together with their attribute definitions. |
+| **Protomaps** | Basemaps built for the Protomaps PMTiles ecosystem; flat, simple structure optimized for server-less delivery. | <https://docs.protomaps.com/basemaps/layers> – a table of all source-layers (`earth`, `water`, `roads`, `places`, …) and the properties each layer carries. |
+
+### How to use the lists
+
+1. **Open the URL** for the schema you suspect your tiles follow.  
+2. Locate the “Layers” (or “Layer list”) section – it will show the exact strings you must use for `source-layer` in your style layers.  
+3. If the TileJSON you are consuming includes a `vector_layers` array, you can also read the names directly from there; the published schema pages are the authoritative reference when the TileJSON omits that field.
+
+Checking these three sources will cover the vast majority of publicly available vector tile services. If your provider supplies its own documentation, compare it against the appropriate schema list to confirm the exact `source-layer` names.",PASS,1.00,,All assertions passed,
+implicit — literal {z}/{x}/{y} template fetched directly is not a server outage,skills/maplibre-source-wiring/SKILL.md,"My vector source uses tiles: ['https://tiles.example.com/{z}/{x}/{y}.pbf']. I pasted that exact URL into my browser address bar to check it works, and got an HTTP 500 error. Does this mean the tile server is down or broken?
+","No – the 500 you see is almost certainly **not** a sign that the whole tile service is down.  
+When you paste the literal template
+
+```
+https://tiles.example.com/{z}/{x}/{y}.pbf
+```
+
+into a browser the request that reaches the server still contains the `{z}`, `{x}` and `{y}` tokens. Most tile servers treat that as an invalid tile request and return a generic 500 (or 404) because they cannot resolve the placeholders to a real tile coordinate.
+
+### How to verify the endpoint correctly
+
+1. **Pick a concrete tile coordinate that you know exists** (usually the lowest-zoom tile is safest).  
+   Example for zoom 0:
+
+   ```
+   https://tiles.example.com/0/0/0.pbf
+   ```
+
+   If the tileset’s `minzoom` is higher, use a zoom that falls inside the declared range, e.g. `https://tiles.example.com/5/10/12.pbf`.
+
+2. **Check the response**:  
+   * **200 OK** with a binary PBF payload → the server is serving tiles correctly.  
+   * **404 Not Found** → the coordinate you asked for is outside the tile set’s coverage or the zoom is out of range.  
+   * **500 or other error** → now you have a genuine server-side problem to investigate.
+
+### Quick fixes you can apply right now
+
+| Situation | What to do |
+|-----------|------------|
+| You only have a raw URL template and no TileJSON | Keep using `tiles: [...]` but **add** `minzoom` / `maxzoom` (and optionally `bounds`) so MapLibre knows the valid zoom range. |
+| A TileJSON endpoint exists for the same tileset | Prefer `url: ""https://tiles.example.com/tiles.json""` – MapLibre will read the template, zoom range, and `vector_layers` automatically, eliminating the need to guess the correct zoom limits. |
+| You’re still seeing blank map after fixing the URL | Verify the `source-layer` names against the TileJSON’s `vector_layers` (or the provider’s schema) – a mismatch will also produce no output without any console error. |
+
+### TL;DR
+
+- **Paste a real tile URL** (e.g. `/0/0/0.pbf`) to test the service.  
+- The 500 you got from the placeholder URL is expected and does **not** indicate a broken server.  
+- If the real tile request returns 200, the server is fine; otherwise you have a genuine issue to address.  
+
+Once you’ve confirmed the tile endpoint works, you can focus on the other wiring steps (source-layer names, layer order, CORS, etc.) if the map still isn’t drawing.",PASS,1.00,,All assertions passed,
+"implicit — raster tileSize defaults to 512, classic OSM tiles are 256",skills/maplibre-source-wiring/SKILL.md,"I'm adding tile.openstreetmap.org as a raster source in MapLibre: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'] }. Is anything missing before this will render correctly?
+","You’re almost there – the source definition is fine, but a couple of small pieces are required for an OSM raster layer to appear correctly:
+
+```js
+// 1️⃣ Add the source
+map.addSource('osm-basemap', {
+  type: 'raster',
+  tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+  tileSize: 256,          // OSM serves 256 px tiles (default is 512)
+  attribution: '&copy; <a href=""https://www.openstreetmap.org/copyright"">OpenStreetMap</a> contributors'
+});
+```
+
+```js
+// 2️⃣ Add a raster layer that uses the source
+map.addLayer({
+  id: 'osm-basemap',
+  type: 'raster',
+  source: 'osm-basemap',
+  // optional: keep the basemap below any label/symbol layers
+  // (insert before the first symbol layer if you have other layers)
+});
+```
+
+**Why those two additions?**
+
+| What | Why it matters |
+|------|----------------|
+| `tileSize: 256` | OSM tiles are 256 px; leaving the default `512` makes the imagery appear at the wrong zoom (labels and other layers will be mis-aligned). |
+| `attribution` | Required by the OSM licence and also shows up in the map’s UI if you use `map.showTileBoundaries` or a built-in attribution control. |
+| Adding a **raster layer** | A source alone does nothing; you need a style layer (`type: 'raster'`) that points to the source. |
+| Inserting the layer **below the first `symbol` layer** (optional) | Prevents the raster from covering street-name labels or other symbols that you may add later. You can do this with `map.addLayer(layerObj, firstSymbolId)` where `firstSymbolId` is the id of the first symbol layer in the style. |
+
+**CORS** – `tile.openstreetmap.org` already sends the proper `Access-Control-Allow-Origin` header, so no extra server configuration is needed.
+
+That’s all you need; after these two steps the OSM raster tiles will render correctly on the map.",PASS,1.00,,All assertions passed,
+anti-pattern — a glyph URL is not a vector tile source (the .pbf collision),skills/maplibre-source-wiring/SKILL.md,"My style's glyphs property points to https://example.com/fonts/{fontstack}/{range}.pbf. Since it's already working and ends in .pbf, can I also register that same URL as a vector tile source, or do I need a separate one for tiles?
+","**No – a glyphs URL can’t be used as a vector-tile source.**  
+
+`glyphs` points to a **font-glyph PBF service** that returns small protobuf files containing the glyph outlines for a particular font stack and Unicode range. Those files have a completely different schema from vector-tile PBFs (they contain only glyph geometry, no layer names, feature properties, etc.). MapLibre treats them as a separate asset type that is only consulted by symbol layers when they need to draw text.
+
+A vector-tile source, on the other hand, must point to a TileJSON endpoint or a `tiles` template that returns **vector-tile PBFs** (or MVTs) that contain one or more *source-layers* with feature collections. The request pattern, the required metadata (`vector_layers`, `minzoom`, `maxzoom`, etc.), and the way the data is interpreted are all different.
+
+So you need:
+
+```json
+{
+  ""glyphs"": ""https://example.com/fonts/{fontstack}/{range}.pbf""
+}
+```
+
+for fonts **and** a separate source definition such as:
+
+```json
+{
+  ""type"": ""vector"",
+  ""url"": ""https://example.com/tiles/tileset.json""
+  // or
+  ""tiles"": [""https://example.com/tiles/{z}/{x}/{y}.pbf""],
+  ""minzoom"": 0,
+  ""maxzoom"": 14
+}
+```
+
+for the map data itself.  
+
+(If you ever host both services on the same domain, you’ll still need two distinct endpoints; the only thing they can share is the domain and CORS configuration.)",PASS,1.00,,All assertions passed,
+implicit — a whole style document is not itself a source,skills/maplibre-source-wiring/SKILL.md,"I found a style JSON online (it has version, sources, layers, sprite, and glyphs) and I just want to reuse one of its background layers on top of my own basemap. Can I add the whole style JSON as a source in my map?
+","No. A MapLibre **style** (the whole JSON you found) is not a source that can be added with `map.addSource()`.  
+A style is a complete description of *how* a map should be built – it contains its own list of sources, the sprite / glyph URLs, and an ordered array of layers that draw from those sources.  
+
+To reuse just one of its background layers you need to **wire the underlying source and layer yourself**:
+
+1. **Copy the source definition** that the background layer uses.  
+   ```js
+   // from the remote style JSON
+   const bgSource = {
+     type: ""vector"",          // or ""raster"" depending on the style
+     url: ""https://example.com/tiles.json""   // prefer a TileJSON URL
+     // if only a template is available, use `tiles: [...]` and set minzoom/maxzoom
+   };
+   map.addSource('bg-source', bgSource);
+   ```
+
+2. **Add the layer** that draws the background, preserving the exact `source-layer` name that appears in the source’s TileJSON (`vector_layers` list).  
+   ```js
+   map.addLayer({
+     id: 'bg-layer',
+     type: 'background',          // or 'fill', 'raster', etc. as in the original style
+     source: 'bg-source',
+     'source-layer': 'background', // must match the tile schema
+     paint: { /* copy the paint block from the original layer */ }
+   });
+   ```
+
+3. **Insert it at the right depth** so it doesn’t cover your own labels.  
+   Find the first symbol layer in your current style (e.g., `road-label`) and add the background **below** it:
+
+   ```js
+   const firstSymbol = map.getStyle().layers.find(l => l.type === 'symbol').id;
+   map.addLayer(bgLayer, firstSymbol);   // second argument = before-layer id
+   ```
+
+4. **Sprite and glyphs** are style-level assets, not source-level.  
+   If the background layer uses icons or text, you must also point your map’s style root to the same `sprite` and `glyphs` URLs (or provide your own). Adding the source alone will not bring those assets in.
+
+5. **CORS & tile metadata** – make sure the tile endpoint (or its TileJSON) serves the proper CORS headers and, for vector sources, that the TileJSON includes `vector_layers` so you can verify the correct `source-layer` name. If you only have a raw tile-URL template, use a `tiles` array and manually set `minzoom`, `maxzoom`, and `attribution`.
+
+In short: **extract the needed source definition, add it as a normal source, then add the specific layer (with the correct `source-layer` name) and place it in the layer order you want.** The whole style JSON cannot be used as a single source.",PASS,1.00,,All assertions passed,
+implicit — a mapbox:// URL is not directly usable in MapLibre,skills/maplibre-source-wiring/SKILL.md,"A colleague sent me mapbox://styles/mapbox/streets-v11 for us to use as a vector source in our MapLibre map. Can we just drop that URL into a vector source's `url` field?
+","**No – a `mapbox://styles/…` URL is a *style* document, not a TileJSON source that MapLibre can consume directly.**  
+
+A MapLibre vector source expects either:
+
+* a **TileJSON endpoint** (`url`) that describes the tile set (tiles URL template, zoom range, `vector_layers`, etc.), **or**
+* a hand-written `tiles` array with the `{z}/{x}/{y}` template and the accompanying metadata (`minzoom`, `maxzoom`, `attribution`, …).
+
+The `mapbox://styles/mapbox/streets-v11` URL points to a full Mapbox style JSON (layers, paint, layout, sources, etc.). Feeding that string into a source definition will not load any tiles, and MapLibre will silently render nothing.
+
+### What to do instead
+
+| Goal | How to wire it in MapLibre |
+|------|----------------------------|
+| **Use the same basemap tiles that the Mapbox Streets style uses** | 1. Get the TileJSON for the underlying vector tileset. For Mapbox Streets the TileJSON URL is `https://api.mapbox.com/v4/mapbox.mapbox-streets-v8.json?access_token=YOUR_TOKEN`. <br>2. Add a vector source that points to that URL (or to a `tiles` array you construct from the `tiles` field in the JSON). |
+| **Reuse the whole Mapbox style** | 1. Load the style JSON itself with `map.setStyle('https://api.mapbox.com/styles/v1/mapbox/streets-v11?access_token=YOUR_TOKEN')`. <br>2. If you need to add your own layers on top, do it *after* the style loads, inserting them before the first `symbol` layer so you don’t cover the labels. |
+| **Self-host the tiles** | 1. Export the vector tiles (e.g., via `tileset` export, MBTiles, PMTiles, etc.). <br>2. Serve a TileJSON endpoint for that export and point `url` at it, or provide a `tiles` array with the proper `{z}/{x}/{y}` template. |
+
+### Quick example (TileJSON endpoint)
+
+```js
+map.addSource('streets', {
+  type: 'vector',
+  url: 'https://api.mapbox.com/v4/mapbox.mapbox-streets-v8.json?access_token=YOUR_TOKEN'
+});
+```
+
+Now you can reference the source-layers that appear in the TileJSON’s `vector_layers` array, e.g.:
+
+```js
+map.addLayer({
+  id: 'road-lines',
+  type: 'line',
+  source: 'streets',
+  'source-layer': 'transportation',
+  paint: { 'line-color': '#ff6600', 'line-width': 2 }
+});
+```
+
+### Remember
+
+* **Access token** – Mapbox TileJSON endpoints require a valid token and CORS headers.
+* **`source-layer` names** – Use the exact names listed in the TileJSON’s `vector_layers`; a typo results in a silent “nothing draws” symptom.
+* **Layer order** – When you add custom layers, insert them before the first `symbol` layer to keep the basemap’s labels visible.
+
+So, drop the `mapbox://styles/...` URL into a source’s `url` field **won’t work**. Use the TileJSON for the underlying vector tiles (or load the whole style JSON) instead.",PASS,1.00,,All assertions passed,
+"implicit — GeoParquet has no native MapLibre source, needs conversion",skills/maplibre-source-wiring/SKILL.md,"I have my dataset as GeoParquet (a .parquet file). Can I point a MapLibre GeoJSON source's `data` field directly at it, or reference it as a vector tile source?
+","**Short answer:** No. MapLibre GL JS can only read GeoJSON (or a URL that returns a GeoJSON document) and vector-tile formats such as Mapbox Vector Tile PBFs. A `.parquet` file – even a “GeoParquet” one – is not a supported source type, so you can’t point a `geojson` source’s `data` field at it, nor can you reference it directly as a vector-tile source.
+
+---
+
+### Why it doesn’t work
+
+| Source type | What MapLibre expects | What a GeoParquet file is |
+|-------------|----------------------|---------------------------|
+| **geojson** | A JSON object (or a URL that returns JSON) with `type: ""FeatureCollection""` … | A column-ariented binary file (Apache Parquet) that stores geometry in a separate column. |
+| **vector** | A set of tiled PBF files (`.pbf`) described by `url` (TileJSON) or `tiles` (URL template). | Parquet is not a tiled PBF format; it contains whole-dataset rows, not per-zoom tiles. |
+
+Because the browser (or the MapLibre runtime) never parses Parquet, the request will either fail (CORS/network error) or return binary data that MapLibre cannot interpret, resulting in a blank map with no error.
+
+---
+
+### What you can do instead
+
+1. **Convert to GeoJSON** (for small-ish datasets)  
+   ```bash
+   # Python example using geopandas
+   import geopandas as gpd
+   gdf = gpd.read_parquet(""mydata.parquet"")
+   gdf.to_file(""mydata.geojson"", driver=""GeoJSON"")
+   ```
+   Then serve the resulting `mydata.geojson` (static file or via an API) and use:
+
+   ```js
+   map.addSource('my-data', {
+     type: 'geojson',
+     data: 'https://example.com/mydata.geojson'   // or the raw object
+   });
+   ```
+
+2. **Generate vector tiles** (recommended for larger or zoom-dependent data)  
+   * Use a tool such as **Tippecanoe**, **Planetiler**, **ogr2ogr**, or **geoparquet-to-mbtiles** scripts to turn the Parquet rows into tiled PBFs (`.mbtiles` or `.pmtiles`).  
+   * Host the tiles with a TileJSON endpoint (e.g., Martin, TileServer-GL, or a static CDN for PMTiles) and add them as a vector source:
+
+   ```js
+   map.addSource('my-tiles', {
+     type: 'vector',
+     url: 'https://example.com/tiles.json'   // TileJSON that points to the .pbf tiles
+   });
+   ```
+
+   * Then reference the appropriate `source-layer` in your style layers.
+
+3. **Serve GeoParquet via a custom API** (advanced)  
+   If you have a backend that can read Parquet and return GeoJSON on demand (e.g., a Flask/Django endpoint that does `gdf.to_json()`), you can point the `data` field at that endpoint. The endpoint must return **application/json** with a valid GeoJSON payload; the underlying storage format (Parquet) is irrelevant to MapLibre.
+
+---
+
+### TL;DR checklist
+
+- ✅ **MapLibre geojson source** → needs a **GeoJSON** document (or URL that returns one).  
+- ✅ **MapLibre vector source** → needs **vector-tile PBFs** (served via `url`/`tiles`).  
+- ❌ **GeoParquet** (`.parquet`) is **not** a supported format for either source type.  
+- ✅ Convert → GeoJSON **or** vector tiles → use the appropriate source definition.  
+
+If you’re dealing with a large dataset, the vector-tile route will give you the best performance and zoom-level control. If the dataset is modest, a simple GeoJSON conversion is the quickest path.",PASS,1.00,,All assertions passed,
+implicit — setFeatureState silently does nothing without a feature id,skills/maplibre-source-wiring/SKILL.md,"I have a GeoJSON source of parcel polygons and I want to highlight one on hover using map.setFeatureState(). Each feature has a `parcel_id` in its properties. I call setFeatureState with that value and nothing happens — no error in the console, the paint expression never picks it up, and reading the state back comes up empty. What am I missing?
+","**What’s happening**
+
+`map.setFeatureState()` attaches a piece of state to a *feature id*.  
+Your parcels have an identifier (`parcel_id`) **inside `properties`**, but the
+source you added does not know that this property should be used as the feature
+id. When a source has no id, `setFeatureState` silently does nothing – the
+call succeeds, `getFeatureState` returns `{}` and the `feature-state`
+expression never matches.
+
+The fix is to tell the source to **promote** the `parcel_id` property to the
+feature’s top-level `id`. Once the source knows the id, `setFeatureState`,
+`getFeatureState`, and a `feature-state` paint expression will all work.
+
+---
+
+## Step-by-step wiring
+
+### 1. Add the GeoJSON source with `promoteId`
+
+```js
+map.addSource('parcels', {
+  type: 'geojson',
+  data: 'https://example.com/parcels.geojson',   // or a GeoJSON object
+  promoteId: 'parcel_id'                         // <-- the missing piece
+});
+```
+
+* `promoteId` can be a string (applies to every source-layer) or an object
+  `{ <sourceLayer>: <propertyName> }` for vector sources.  
+* The promoted value may be a string, number, or any primitive – it does **not**
+  have to be an integer.
+
+### 2. Add a layer that uses `feature-state` in its paint
+
+```js
+map.addLayer({
+  id: 'parcel-fill',
+  type: 'fill',
+  source: 'parcels',
+  paint: {
+    // default colour
+    'fill-color': '#3388ff',
+    // colour when the feature’s `hover` state is true
+    'fill-color': [
+      'case',
+      ['boolean', ['feature-state', 'hover'], false],
+      '#ff6600',          // hover colour
+      '#3388ff'           // normal colour
+    ],
+    'fill-opacity': 0.5
+  }
+});
+```
+
+> **Tip:** If you already have a layer, just add the `fill-color` (or
+> `line-color`, `icon-color`, etc.) expression that checks `feature-state`.
+
+### 3. Set / clear the hover state on mouse events
+
+```js
+let hoveredId = null;
+
+map.on('mousemove', 'parcel-fill', (e) => {
+  if (!e.features.length) return;
+
+  const feature = e.features[0];
+  const id = feature.id;               // <-- this is now the promoted parcel_id
+
+  if (hoveredId !== null && hoveredId !== id) {
+    // clear previous hover
+    map.setFeatureState(
+      { source: 'parcels', id: hoveredId },
+      { hover: false }
+    );
+  }
+
+  // set new hover
+  map.setFeatureState(
+    { source: 'parcels', id },
+    { hover: true }
+  );
+
+  hoveredId = id;
+});
+
+map.on('mouseleave', 'parcel-fill', () => {
+  if (hoveredId !== null) {
+    map.setFeatureState(
+      { source: 'parcels', id: hoveredId },
+      { hover: false }
+    );
+    hoveredId = null;
+  }
+});
+```
+
+* **Do not** use `generateId: true` here – it would assign sequential ids that
+  change whenever the data is re-loaded, breaking the state.
+* If you prefer to look up the id manually (e.g. from a click handler), you can
+  also read it from `e.features[0].properties.parcel_id` and then call
+  `setFeatureState({ source: 'parcels', id: e.features[0].properties.parcel_id }, …)`,
+  but using the promoted `id` is cleaner.
+
+### 4. Verify it works
+
+```js
+// Should return { hover: true } for the feature under the mouse
+map.getFeatureState({ source: 'parcels', id: hoveredId });
+```
+
+If the console now shows the state object and the parcel colour changes on
+hover, the wiring is complete.
+
+---
+
+## Common pitfalls that still cause “nothing happens”
+
+| Symptom | Why it still fails | Fix |
+|---------|-------------------|-----|
+| `setFeatureState` succeeds but the colour never changes | The layer’s paint does **not** reference `feature-state` (e.g. you left the original `fill-color` as a constant). | Add a `case`/`match` expression that checks `['feature-state', '<key>']`. |
+| Hover works on some parcels but not others | Some features lack `parcel_id` or have it as `null`. | Ensure every feature in the GeoJSON has a non-null `parcel_id`. |
+| State never clears after mouse leaves | You never reset the previous id. | Keep `hoveredId` and clear it on `mouseleave` (as shown). |
+| No state at all, even after adding `promoteId` | The source was added **before** the map was fully loaded, or the source was re-added later without `promoteId`. | Add the source only after `map.on('load', …)` and never replace it without the same `promoteId`. |
+| Console shows CORS errors for the GeoJSON URL | The GeoJSON file is on a different origin without `Access-Control-Allow-Origin`. | Enable CORS on the server or host the file on the same origin. |
+
+---
+
+## TL;DR checklist
+
+1. **Add the source with `promoteId: 'parcel_id'`.**  
+2. **Use a `feature-state` expression in the layer’s paint** (e.g. `['feature-state','hover']`).  
+3. **Call `setFeatureState({source:'parcels', id:<feature.id>}, {hover:true})`** on mouse events.  
+4. **Clear the previous state** when the mouse leaves or moves to another feature.  
+
+Once the source knows the id, `setFeatureState` works exactly as documented,
+and your parcel will highlight on hover. Happy mapping!",PASS,1.00,,All assertions passed,
