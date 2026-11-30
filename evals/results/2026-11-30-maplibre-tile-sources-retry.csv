@@ -1,0 +1,582 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+explicit — GeoJSON vs tiles decision for a real scenario,skills/maplibre-tile-sources/SKILL.md,"I have about 8,000 hiking trail segments stored as GeoJSON, and users need to click a trail to see its name and distance. I also need a basemap showing terrain and roads. How should I set up the data sources in MapLibre — do I need vector tiles, or can I use GeoJSON?
+","**Short answer**
+
+*Yes – you can get away with a plain GeoJSON source for 8 000 trail segments, but you’ll get a smoother, more future-proof experience if you turn the trails into a small vector-tile set (or a PMTiles archive) and keep the basemap as a hosted vector source. The “two-source” pattern – basemap + your own data – is the recommended way to meet the click-to-show-name-and-distance requirement while keeping the map fast on desktop **and** mobile.*
+
+Below is a step-by-step guide that explains why, shows the performance trade-offs, and gives you ready-to-copy code for both the “quick-and-dirty” GeoJSON approach and the “production-ready” vector-tile approach.
+
+---
+
+## 1️⃣ Why the choice matters for 8 000 features
+
+| Metric | Approx. size for 8 000 trail segments* | What you’ll see in the browser |
+|--------|----------------------------------------|--------------------------------|
+| **GeoJSON** | 2 – 5 MB (depends on geometry complexity & coordinate precision) | • One HTTP request (or inline data) <br>• Full file parsed on load <br>• Click/hover works out-of-the-box <br>• 1–2 s parse on a typical desktop, 2–4 s on a low-end phone if geometry isn’t simplified |
+| **Vector tiles (e.g. MVT/PMTiles)** | 200 KB – 1 MB (8 000 features → ~10 KB per zoom level, heavily compressed) | • Only tiles that intersect the viewport are fetched <br>• Near-instant render at any zoom <br>• Same click/hover API (`queryRenderedFeatures`) <br>• Works offline if you bundle a PMTiles file |
+
+\*The exact GeoJSON size depends on how many vertices each trail has and how many decimal places you keep. A typical “trail line” with ~30 vertices per segment is ~3 KB, so 8 000 × 3 KB ≈ 24 MB before you start simplifying. After geometry simplification (e.g. `mapshaper -simplify 10%`) you’re usually in the 2-5 MB sweet-spot.
+
+### Bottom line
+
+* **If you’re building a quick prototype or an internal tool** and you can afford a 2-5 MB download, go with a plain GeoJSON source.  
+* **If you expect public users, mobile browsers, or you want to add more trails later**, generate a tiny vector-tile set (or a PMTiles archive) – it costs almost nothing to do and gives you a big performance win.
+
+---
+
+## 2️⃣ The “two-source” pattern you’ll use in either case
+
+| Source | Type | What it provides |
+|--------|------|-------------------|
+| **Basemap** | `vector` (hosted style URL or individual vector source) | Terrain DEM + road/label layers (e.g. MapTiler “terrain-v2”, OpenFreeMap, or any XYZ vector tile service) |
+| **Trails** | `geojson` **or** `vector` (or `pmtiles`) | Your 8 000 trail segments, styled as lines and made queryable for pop-ups |
+
+Both sources live in the same style JSON, but they stay separate – that’s the clean, maintainable way to mix a basemap with your own data.
+
+---
+
+## 3️⃣ Quick-and-dirty: GeoJSON source
+
+### 3.1. Prepare the GeoJSON
+
+1. **Simplify** to keep the file < 2 MB (optional but recommended).  
+   ```bash
+   # Using mapshaper (install with npm i -g mapshaper)
+   mapshaper trails.geojson -simplify 10% -o format=geojson trails_simplified.geojson
+   ```
+2. **Add the properties you need** (`name`, `distance_km`, maybe `difficulty`).  
+   ```json
+   {
+     ""type"":""Feature"",
+     ""properties"":{""name"":""Eagle Ridge Trail"",""distance_km"":7.3},
+     ""geometry"":{""type"":""LineString"",""coordinates"":[[...],...]}
+   }
+   ```
+
+### 3.2. Add the source & layers in MapLibre
+
+```javascript
+// 1️⃣ Create the map (use any vector basemap style you like)
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://api.maptiler.com/maps/terrain-v2/style.json?key=YOUR_KEY', // vector basemap with terrain
+  center: [-122.45, 37.75],
+  zoom: 10
+});
+
+// 2️⃣ When the style is ready, add the GeoJSON source
+map.on('style.load', () => {
+  map.addSource('trails', {
+    type: 'geojson',
+    data: '/data/trails_simplified.geojson'   // or an inline object
+  });
+
+  // 3️⃣ Line layer for the trails
+  map.addLayer({
+    id: 'trails-line',
+    type: 'line',
+    source: 'trails',
+    paint: {
+      'line-color': '#ff7f00',
+      'line-width': [
+        'interpolate', ['linear'], ['zoom'],
+        10, 2,
+        14, 5
+      ]
+    }
+  });
+
+  // 4️⃣ Optional “halo” for better contrast over the basemap
+  map.addLayer({
+    id: 'trails-halo',
+    type: 'line',
+    source: 'trails',
+    paint: {
+      'line-color': '#ffffff',
+      'line-width': [
+        'interpolate', ['linear'], ['zoom'],
+        10, 4,
+        14, 8
+      ],
+      'line-opacity': 0.6
+    },
+    layout: { 'line-cap': 'round', 'line-join': 'round' }
+  });
+
+  // 5️⃣ Click handler to show name & distance
+  map.on('click', 'trails-line', (e) => {
+    const props = e.features[0].properties;
+    new maplibregl.Popup()
+      .setLngLat(e.lngLat)
+      .setHTML(
+        `<strong>${props.name}</strong><br/>${props.distance_km} km`
+      )
+      .addTo(map);
+  });
+
+  // Change cursor on hover
+  map.on('mouseenter', 'trails-line', () => map.getCanvas().style.cursor = 'pointer');
+  map.on('mouseleave', 'trails-line', () => map.getCanvas().style.cursor = '');
+});
+```
+
+**Pros**
+
+* No tile server to set up.  
+* Full access to every property client-side (you can edit, filter, etc.).  
+
+**Cons**
+
+* The whole file is downloaded on every page load.  
+* Mobile devices may feel a slight lag if the file is > 3 MB.  
+
+---
+
+## 4️⃣ Production-ready: Vector tiles (or PMTiles)
+
+### 4.1. Turn the GeoJSON into tiles
+
+**Option A – tippecanoe (small, static set)**  
+
+```bash
+# Install tippecanoe (brew install tippecanoe or from source)
+tippecanoe \
+  --output=trails.mbtiles \
+  --layer=trails \
+  --minimum-zoom=5 \
+  --maximum-zoom=14 \
+  --drop-densest-as-needed \
+  --simplify-only-low-zoom \
+  trails_simplified.geojson
+```
+
+*Result*: `trails.mbtiles` (~200 KB) containing vector tiles for zoom 5-14.
+
+**Option B – PMTiles (single-file, server-less)**  
+
+```bash
+# Convert the MBTiles to a PMTiles archive (requires the pmtiles CLI)
+pmtiles convert trails.mbtiles trails.pmtiles
+```
+
+You can now serve the `.pmtiles` file with a static web server (or even embed it in the app bundle for offline use).
+
+### 4.2. Add the vector source to MapLibre
+
+#### 4.2.1. Using a regular XYZ vector tile endpoint (e.g. MapTiler, self-hosted)
+
+```javascript
+map.addSource('trails', {
+  type: 'vector',
+  // If you have a public tile URL:
+  // url: 'https://mytileserver.com/tiles/{z}/{x}/{y}.pbf',
+  // Or TileJSON:
+  // url: 'https://mytileserver.com/trails.json',
+  // For a simple XYZ endpoint you can also use:
+  tiles: ['https://mytileserver.com/tiles/{z}/{x}/{y}.pbf'],
+  // Optional: set the maxzoom/minzoom to match what you generated
+  maxzoom: 14,
+  minzoom: 5
+});
+```
+
+#### 4.2.2. Using a PMTiles file (client-side)
+
+```javascript
+// Load the PMTiles library (npm i @mapbox/pmtiles or use a CDN)
+import { PMTiles } from ""https://cdn.jsdelivr.net/npm/@mapbox/pmtiles@3.0.0/+esm"";
+
+const pmtiles = new PMTiles('trails.pmtiles');
+map.addSource('trails', {
+  type: 'vector',
+  url: pmtiles.getTileURL()   // returns a ""pmtiles://"" URL that MapLibre understands
+});
+```
+
+> **Tip:** If you bundle the PMTiles file with your app (e.g. via Webpack or Vite), you can import it as a URL (`import trailsUrl from './trails.pmtiles?url'`) and pass that string to `PMTiles`.
+
+### 4.3. Add the line layer (same as before, but reference the source-layer)
+
+```javascript
+map.addLayer({
+  id: 'trails-line',
+  type: 'line',
+  source: 'trails',
+  'source-layer': 'trails',   // name you gave with tippecanoe (--layer)
+  paint: {
+    'line-color': '#ff7f00',
+    'line-width': [
+      'interpolate', ['linear'], ['zoom'],
+      10, 2,
+      14, 5
+    ]
+  }
+});
+```
+
+The click handler is identical – `queryRenderedFeatures` works on vector tiles just like on GeoJSON.
+
+### 4.4. Why this is better for 8 000 trails
+
+| Aspect | GeoJSON | Vector tiles (or PMTiles) |
+|--------|---------|---------------------------|
+| **Initial download** | 2-5 MB (single request) | ~200 KB (first tile) + a few more as you pan/zoom |
+| **Parsing time** | Full JSON parse → 1-2 s on desktop, up to 4 s on low-end phone | Tiny binary parse per tile → < 100 ms total |
+| **Zoom-dependent detail** | Same geometry at every zoom (you must simplify yourself) | You can generate more detail at high zoom, less at low zoom (tippecanoe does this automatically) |
+| **Future scaling** | Adding more trails means a bigger file → re-download | Add new features to the MBTiles/PMTiles and republish – the client only fetches the new tiles |
+| **Offline** | Needs the whole file (still possible) | A single `.pmtiles` file can be bundled for true offline use |
+
+---
+
+## 5️⃣ Putting it all together – final recommended setup
+
+```javascript
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://api.maptiler.com/maps/terrain-v2/style.json?key=YOUR_KEY', // vector basemap with terrain DEM
+  center: [-122.45, 37.75],
+  zoom: 10
+});
+
+map.on('style.load', async () => {
+  // ---- 1️⃣ Add the trail source (vector) ----
+  // Option A: XYZ endpoint
+  // map.addSource('trails', { type: 'vector', tiles: ['https://mytileserver.com/trails/{z}/{x}/{y}.pbf'] });
+
+  // Option B: PMTiles (client-side)
+  const pm = new PMTiles('trails.pmtiles');
+  map.addSource('trails', { type: 'vector', url: pm.getTileURL() });
+
+  // ---- 2️⃣ Add the line layer (and optional halo) ----
+  map.addLayer({
+    id: 'trails-halo',
+    type: 'line',
+    source: 'trails',
+    'source-layer': 'trails',
+    paint: {
+      'line-color': '#ffffff',
+      'line-width': [
+        'interpolate', ['linear'], ['zoom'],
+        10, 4,
+        14, 8
+      ],
+      'line-opacity': 0.6
+    },
+    layout: { 'line-cap': 'round', 'line-join': 'round' }
+  });
+
+  map.addLayer({
+    id: 'trails-line',
+    type: 'line',
+    source: 'trails',
+    'source-layer': 'trails',
+    paint: {
+      'line-color': '#ff7f00',
+      'line-width': [
+        'interpolate', ['linear'], ['zoom'],
+        10, 2,
+        14, 5
+      ]
+    }
+  });
+
+  // ---- 3️⃣ Click / hover handling ----
+  map.on('click', 'trails-line', (e) => {
+    const props = e.features[0].properties;
+    new maplibregl.Popup()
+      .setLngLat(e.lngLat)
+      .setHTML(`<strong>${props.name}</strong><br/>${props.distance_km} km`)
+      .addTo(map);
+  });
+
+  map.on('mouseenter', 'trails-line', () => map.getCanvas().style.cursor = 'pointer');
+  map.on('mouseleave', 'trails-line', () => map.getCanvas().style.cursor = '');
+});
+```
+
+**Result:**  
+
+* A fast, terrain-aware basemap (vector) that works on any device.  
+* Your 8 000 trails are delivered as tiny vector tiles, instantly queryable for pop-ups.  
+* Adding more trails later only means rebuilding the MBTiles/PMTiles file – the client code stays unchanged.
+
+---
+
+## 6️⃣ Checklist before you ship
+
+| ✅ | Item |
+|----|------|
+| **Data size** – GeoJSON < 2 MB **or** vector tiles < 500 KB. |
+| **Geometry simplification** – use `mapshaper` or tippecanoe’s `--simplify-only-low-zoom`. |
+| **Properties** – keep only what you need (`name`, `distance_km`, maybe `difficulty`). |
+| **Basemap source** – a vector style that includes a `raster-dem` source for terrain (e.g. MapTiler “terrain-v2”). |
+| **Layer order** – add your trail layers **before** the first symbol layer of the basemap if you want your lines to appear under road labels. |
+| **CORS** – ensure the tile server (or PMTiles) is served with `Access-Control-Allow-Origin: *` (or your domain). |
+| **Attribution** – include basemap attribution (MapTiler, OpenStreetMap, etc.) and any trail-data attribution. |
+| **Mobile testing** – open the map on a phone, check load time, pan/zoom, and click pop-ups. |
+| **Offline option** – if you need a completely offline app, bundle the `.pmtiles` file and use the PMTiles loader as shown. |
+
+---
+
+## 7️⃣ TL;DR – What you should do
+
+1. **Simplify** the GeoJSON to keep it under ~2 MB.  
+2. **If you’re okay with a single 2-5 MB download** and you’re only targeting desktop users → use the **GeoJSON source** (code in §3).  
+3. **If you want a snappy mobile experience, future-proof scaling, or offline capability** → generate **vector tiles** with tippecanoe (or Planetiler) and add them as a `vector` (or `pmtiles`) source (code in §4).  
+4. Keep the **basemap as a separate vector source** (terrain + roads).  
+5. Use the same click-handler pattern (`queryRenderedFeatures`) for either source type.
+
+That gives you a fast, interactive trail map with terrain context, and you’ll be ready to add more data later without re-architecting the whole style. Happy mapping!",PASS,1.00,,All assertions passed,
+explicit — GeoJSON vs tiles decision for a real scenario,skills/maplibre-tile-sources/SKILL.md,"I have about 8,000 hiking trail segments stored as GeoJSON, and users need to click a trail to see its name and distance. I also need a basemap showing terrain and roads. How should I set up the data sources in MapLibre — do I need vector tiles, or can I use GeoJSON?
+","**Short answer**
+
+*Use a **vector-tile basemap** (or a raster-dem + raster imagery basemap) and keep the **trail data as a GeoJSON source** – you’re right on the edge of the “sweet-spot” for GeoJSON, and it gives you instant click-/hover-interaction without any extra tile-generation work.  
+If the GeoJSON file grows past ~2 MB (or you notice a 1-2 s pause on load on mobile), switch the trails to a tiny vector-tile layer generated with **tippecanoe** (or **Planetiler**) and keep the same basemap.*
+
+Below is a step-by-step guide, the reasoning behind it, and the “what-if” paths you can take later.
+
+---
+
+## 1. Why GeoJSON is OK for ~8 k trail segments
+
+| Metric | Typical range for 8 k trails | Impact on the browser |
+|--------|------------------------------|-----------------------|
+| **Feature count** | 8 000 (well below 5 000 – 50 000 “lag zone”) | No problem for feature-lookup or event handling |
+| **File size** (after modest simplification) | 0.8 – 2 MB (depends on line detail) | Loads instantly on desktop, < 1 s on most mobiles |
+| **Parsing time** | < 300 ms (Chrome V8) | No noticeable UI freeze |
+| **Interactivity** | Full client-side access to properties (`name`, `distance`) | Perfect for click/hover pop-ups |
+
+The **GeoJSON performance thresholds** in the skill state:
+
+| Range | Size / features | Behaviour |
+|------|----------------|-----------|
+| Sweet spot | < 2 MB / < 5 000 features | Instant load |
+| Lag zone | 5–20 MB / up to ~50 k | 1–3 s parse, mobile may stutter |
+| Crash zone | > 50 MB / > 100 k | Browser may freeze |
+
+Your dataset sits **just inside the sweet-spot** if you keep the file under ~2 MB. That’s easily achievable by:
+
+* **Simplifying the line geometry** (e.g. `mapshaper -simplify 5%` or `topojson` to share vertices).
+* **Reducing coordinate precision** to 5-6 decimal places (≈ 10 cm accuracy, more than enough for hiking trails).
+* **Stripping unused properties** – keep only `name`, `distance`, maybe `difficulty` and an `id`.
+
+If you do those steps, the GeoJSON will be fast, lightweight, and you get **full client-side access** to the properties for pop-ups, filtering, or editing.
+
+---
+
+## 2. Recommended source layout
+
+```json
+{
+  ""version"": 8,
+  ""sources"": {
+    // 1️⃣ Basemap – vector tiles (or raster-dem + raster imagery)
+    ""basemap"": {
+      ""type"": ""vector"",
+      ""url"": ""https://api.maptiler.com/maps/streets-v2/style.json?key=YOUR_KEY""
+      // any hosted vector style works (OpenFreeMap, MapTiler, etc.)
+    },
+
+    // 2️⃣ Trail data – GeoJSON (inline or URL)
+    ""trails"": {
+      ""type"": ""geojson"",
+      ""data"": ""data/trails.geojson""
+    },
+
+    // 3️⃣ Optional DEM for 3-D terrain (if you want hillshading / extrusion)
+    ""terrain"": {
+      ""type"": ""raster-dem"",
+      ""url"": ""https://api.maptiler.com/tiles/terrain-v2/tiles.json?key=YOUR_KEY"",
+      ""tileSize"": 256,
+      ""maxzoom"": 14
+    }
+  },
+
+  ""layers"": [
+    // ---- Basemap layers (auto-included from the style) ----
+    // (you can keep the basemap style untouched)
+
+    // ---- Trail line layer (drawn *below* the first symbol layer so labels stay on top) ----
+    {
+      ""id"": ""trails-line"",
+      ""type"": ""line"",
+      ""source"": ""trails"",
+      ""layout"": {
+        ""line-join"": ""round"",
+        ""line-cap"": ""round""
+      },
+      ""paint"": {
+        ""line-color"": ""#006400"",
+        ""line-width"": [
+          ""interpolate"",
+          [""linear""],
+          [""zoom""],
+          10, 2,
+          14, 4,
+          18, 8
+        ]
+      }
+    },
+
+    // ---- Optional line highlight on hover / click (handled in JS) ----
+    {
+      ""id"": ""trails-line-highlight"",
+      ""type"": ""line"",
+      ""source"": ""trails"",
+      ""filter"": [""=="", ""$type"", ""LineString""],   // placeholder, will be set dynamically
+      ""paint"": {
+        ""line-color"": ""#ff8c00"",
+        ""line-width"": 6
+      }
+    }
+  ],
+
+  // Optional terrain & sky (if you added the DEM source)
+  ""terrain"": {
+    ""source"": ""terrain"",
+    ""exaggeration"": 1.5
+  },
+  ""sky"": {
+    ""sky-type"": ""atmosphere"",
+    ""sun"": [0.0, 0.0],
+    ""sky-color"": ""#88ccee"",
+    ""horizon-color"": ""#ffffff"",
+    ""fog"": { ""range"": [0, 5000] }
+  }
+}
+```
+
+### What the pieces do
+
+| Source | Why it’s used |
+|--------|---------------|
+| **basemap (vector)** | Gives you crisp roads, place-labels, and terrain contours. Vector means you can still style it (e.g., hide road labels you don’t need) and it works at any screen density. |
+| **trails (geojson)** | Small enough to load in one request, gives you direct access to `properties` for pop-ups. No tile server required. |
+| **terrain (raster-dem)** | Optional – adds 3-D hills, hillshading, or extrusion of the trail line (e.g., show elevation profile). If you don’t need 3-D, you can drop this source. |
+
+**Layer order tip:** Insert your trail line **before the first symbol layer** of the basemap (or after the road lines but before labels). That keeps road/label symbols on top of the trails, preserving readability. The `maplibre-source-wiring` skill has a helper function to find the first symbol layer automatically.
+
+---
+
+## 3. Interaction code (click → name & distance)
+
+```javascript
+// Assuming `map` is your MapLibre GL JS instance
+map.on('load', () => {
+  // Add the style defined above (or load it via map.setStyle(...))
+
+  // Click handler
+  map.on('click', 'trails-line', (e) => {
+    const feature = e.features[0];
+    const name = feature.properties.name || 'Unnamed trail';
+    const distance = feature.properties.distance
+      ? `${feature.properties.distance} km`
+      : 'unknown length';
+
+    new maplibregl.Popup()
+      .setLngLat(e.lngLat)
+      .setHTML(`<strong>${name}</strong><br/>${distance}`)
+      .addTo(map);
+  });
+
+  // Change cursor on hover
+  map.on('mouseenter', 'trails-line', () => map.getCanvas().style.cursor = 'pointer');
+  map.on('mouseleave', 'trails-line', () => map.getCanvas().style.cursor = '');
+});
+```
+
+*Because the source is GeoJSON, `e.features[0].properties` contains exactly the fields you stored – no extra `feature-state` gymnastics needed.*
+
+---
+
+## 4. When to switch to vector tiles for the trails
+
+If after simplifying you still end up with:
+
+* **File size > 2 MB** (e.g., very detailed elevation-profile lines)
+* **Noticeable 1-2 s pause** on mobile when the map first loads
+* **Future growth** (you expect to add more trails, POIs, or user-generated edits)
+
+…then move the trails to a **tiny vector-tile source**. The workflow is:
+
+1. **Generate tiles** (one-time build)  
+   ```bash
+   tippecanoe -o trails.pmtiles \
+     --layer=trails \
+     --drop-densest-as-needed \
+     --simplify-only-low-zoom \
+     --maximum-zoom=14 \
+     --minimum-zoom=5 \
+     data/trails.geojson
+   ```
+   *`tippecanoe` automatically creates a compact MVT set; `--drop-densest-as-needed` keeps the tile size < 500 KB.*
+
+2. **Serve the tiles** – easiest is the **PMTiles** pattern (server-less) or a simple static tile server (e.g., `tileserver-gl`, `tileserver-php`, or a Cloudflare Workers script). The skill *maplibre-pmtiles-patterns* shows the exact wiring.
+
+3. **Add the source** to your style:
+   ```json
+   ""trails"": {
+     ""type"": ""vector"",
+     ""url"": ""https://my.cdn.com/tiles/trails.pmtiles.json""
+   }
+   ```
+
+4. **Update the layer** to reference the vector source:
+   ```json
+   {
+     ""id"": ""trails-line"",
+     ""type"": ""line"",
+     ""source"": ""trails"",
+     ""source-layer"": ""trails"",   // name you gave with --layer
+     ""layout"": { ... },
+     ""paint"": { ... }
+   }
+   ```
+
+**Benefits of the switch**
+
+| Benefit | Why it matters for trails |
+|---------|---------------------------|
+| **Only visible tiles are fetched** | Even if you later add 50 k more segments, the client still only downloads what it needs. |
+| **Zoom-dependent simplification** | You can keep full detail at zoom 14+ and a heavily simplified version at zoom 5-10, keeping the map snappy on low-end devices. |
+| **Smaller network payload** | A 2 MB GeoJSON becomes a set of ~10 KB tiles per zoom level (often < 500 KB total for a typical viewport). |
+| **Future-proof** | Adding new attributes (e.g., `difficulty`, `status`) only requires a new tile build, not a client-side re-parse of a huge file. |
+
+---
+
+## 5. Terrain & hillshading (optional)
+
+If you want a **terrain-aware basemap** (3-D hills, hillshade, or extrusion of the trail line), add a `raster-dem` source as shown in the style JSON above and enable the `terrain` property. Most hosted providers (MapTiler, OpenFreeMap) already expose a DEM tile set you can point at.
+
+```json
+""terrain"": {
+  ""source"": ""terrain"",
+  ""exaggeration"": 1.2
+}
+```
+
+You can then style the trail line with `line-elevation` to make it follow the terrain, or add a separate `fill-extrusion` layer for a 3-D “ridge” effect.
+
+---
+
+## 6. TL;DR checklist
+
+| ✅ | Action |
+|---|--------|
+| **1** | Simplify the GeoJSON (line simplification, precision reduction) → aim for **≤ 2 MB**. |
+| **2** | Use a **vector-tile basemap** (hosted style URL) as `basemap` source. |
+| **3** | Add the **trail GeoJSON** as a `geojson` source (`trails`). |
+| **4** | Insert the trail line layer **before the first symbol layer** of the basemap. |
+| **5** | Wire up click/hover pop-ups to read `properties.name` and `properties.distance`. |
+| **6** (optional) | Add a `raster-dem` source for 3-D terrain if you want hillshading. |
+| **7** (future) | If the GeoJSON grows > 2 MB or you notice load lag, generate **vector tiles** with tippecanoe (or Planetiler) and replace the `geojson` source with a `vector` source. |
+
+---
+
+### Bottom line
+
+> **You can start with a single GeoJSON source for the 8 k trails.**  
+> Keep the file small, and you’ll have instant interactivity and zero tile-server maintenance.  
+> **If the file gets larger or you anticipate growth, switch the trails to a tiny vector-tile set**—the rest of your map (basemap + optional DEM) stays exactly the same.
+
+Happy mapping! 🚶‍♀️🗺️",PASS,1.00,,All assertions passed,
