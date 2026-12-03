@@ -1,0 +1,2438 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+implicit — replacing specific Mapbox plugins after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox GL JS to MapLibre. My app uses @mapbox/mapbox-gl-draw for drawing shapes and @mapbox/mapbox-gl-geocoder for the search box. What do I need to do about each of them?
+","Below is a **step-by-step migration checklist** for the two plugins you mentioned.  
+It follows the same order as the main Mapbox->MapLibre migration guide, so you can copy-paste the snippets into your existing code and keep everything working.
+
+---
+
+## 1️⃣ Quick “before → after” snapshot
+
+| Feature | Mapbox code (old) | MapLibre replacement (new) |
+|---------|-------------------|----------------------------|
+| **Drawing** | `import MapboxDraw from '@mapbox/mapbox-gl-draw'`<br>`new MapboxDraw({...})` | **Option A:** Keep `@mapbox/mapbox-gl-draw` but rename its CSS classes (`mapboxgl-` → `maplibregl-`). <br>**Option B (recommended):** Switch to **Terra Draw** (`terra-draw` + `terra-draw-maplibre-gl-adapter`). |
+| **Geocoder** | `import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder'`<br>`new MapboxGeocoder({ accessToken, ... })` | Install **@maplibre/maplibre-gl-geocoder** and point it at an open geocoding service (Nominatim, Photon, MapTiler, …). No access token is needed. |
+
+Both plugins will work after you have completed the **core migration steps** (swap the package, remove the token, point the map at a non-Mapbox style). The sections below walk you through the exact changes.
+
+---
+
+## 2️⃣ Core migration (run this first)
+
+> If you have already swapped `mapbox-gl` → `maplibre-gl` and removed `mapboxgl.accessToken`, you can skip to the plugin-specific sections.
+
+```bash
+# 1️⃣ Replace the core library
+npm uninstall mapbox-gl
+npm install maplibre-gl
+
+# 2️⃣ Install the new plugins (see sections 3 & 4)
+npm install @maplibre/maplibre-gl-geocoder terra-draw terra-draw-maplibre-gl-adapter
+# (or keep the old draw package if you prefer option A)
+```
+
+```js
+// BEFORE (Mapbox)
+import mapboxgl from 'mapbox-gl';
+import 'mapbox-gl/dist/mapbox-gl.css';
+mapboxgl.accessToken = 'YOUR_MAPBOX_TOKEN';
+
+// AFTER (MapLibre)
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+// ❌ No accessToken any more
+```
+
+```js
+// BEFORE – style URL
+const map = new mapboxgl.Map({
+  container: 'map',
+  style: 'mapbox://styles/mapbox/streets-v12',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+
+// AFTER – any non-Mapbox style (OpenFreeMap is a quick test)
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/liberty',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+```
+
+> **Tip:** If you have a custom style that you exported from Mapbox Studio, open it in **Maputnik**, replace every `mapbox://` source URL with the URL of the new tile source you plan to use, and then point `style` at that edited JSON (or host it yourself).
+
+---
+
+## 3️⃣ Migrating **@mapbox/mapbox-gl-draw**
+
+### Option A – Keep the original draw library
+
+`@mapbox/mapbox-gl-draw` works with MapLibre **as long as you rename its CSS classes**. The library itself only talks to the MapLibre API (which is a superset of the Mapbox v1 API), so no code changes are required beyond the class rename.
+
+```js
+// 1️⃣ Import the same package (still @mapbox)
+import MapboxDraw from '@mapbox/mapbox-gl-draw';
+import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
+
+// 2️⃣ Before creating the control, patch the class names
+// (run once, after the CSS has been loaded)
+Object.entries({
+  'mapboxgl-ctrl': 'maplibregl-ctrl',
+  'mapboxgl-ctrl-group': 'maplibregl-ctrl-group',
+  'mapboxgl-ctrl-draw': 'maplibregl-ctrl-draw',
+  'mapboxgl-ctrl-draw-polygon': 'maplibregl-ctrl-draw-polygon',
+  // …add any others you see in the DOM
+}).forEach(([oldCls, newCls]) => {
+  const styleSheet = document.styleSheets[0];
+  // duplicate each rule with the new selector
+  for (let i = 0; i < styleSheet.cssRules.length; i++) {
+    const rule = styleSheet.cssRules[i];
+    if (rule.selectorText && rule.selectorText.includes(oldCls)) {
+      const newSelector = rule.selectorText.replaceAll(oldCls, newCls);
+      styleSheet.insertRule(`${newSelector} { ${rule.style.cssText} }`, styleSheet.cssRules.length);
+    }
+  }
+});
+
+// 3️⃣ Create the draw control exactly as before
+const draw = new MapboxDraw({
+  displayControlsDefault: false,
+  controls: {
+    polygon: true,
+    line_string: true,
+    point: true,
+    trash: true
+  }
+});
+map.addControl(draw);
+```
+
+**What to watch for**
+
+| Symptom | Likely cause |
+|---------|--------------|
+| Toolbar icons are invisible or unclickable | CSS class rename missed – inspect the DOM for `mapboxgl-` prefixes and add them to the patch list. |
+| Keyboard shortcuts (e.g. `Delete`, number keys) don’t work | The same class rename is required for the hidden “active” styles. |
+| `map.addControl(draw)` throws “Control must be an IControl” | You are still importing the **Mapbox** version of `mapbox-gl` somewhere else; make sure all imports point to `maplibre-gl`. |
+
+### Option B – Switch to **Terra Draw** (recommended for long-term maintenance)
+
+Terra Draw is a drawing library that was built to be **map-library agnostic**. It works with MapLibre out of the box and receives active maintenance.
+
+```bash
+npm install terra-draw terra-draw-maplibre-gl-adapter
+```
+
+```js
+// 1️⃣ Import the adapter that ties Terra Draw to MapLibre
+import { MapLibreAdapter } from 'terra-draw-maplibre-gl-adapter';
+import { Draw } from 'terra-draw';
+
+// 2️⃣ Create the adapter and the draw instance
+const mapLibreAdapter = new MapLibreAdapter(map); // `map` is your MapLibre map instance
+const draw = new Draw(mapLibreAdapter, {
+  // Terra Draw options – they map 1:1 to the Mapbox-GL-Draw ones
+  controls: {
+    polygon: true,
+    lineString: true,
+    point: true,
+    trash: true
+  },
+  // optional: custom CSS class prefix (defaults to ""maplibregl-"")
+  classPrefix: 'maplibregl-'
+});
+
+// 3️⃣ Add the UI (Terra Draw ships its own CSS)
+import 'terra-draw/dist/terra-draw.css';
+map.addControl(draw);
+```
+
+**Why you might prefer Terra Draw**
+
+| Reason | Terra Draw |
+|--------|------------|
+| No CSS-class hackwork | ✅ Uses `maplibregl-` prefixes natively |
+| Actively maintained (2024-2025) | ✅ Bug fixes, TypeScript typings |
+| Same API surface (add, delete, getAll, etc.) | ✅ Drop-in for most existing code |
+| Works with MapLibre v6+ (ESM-only) | ✅ No UMD issues |
+
+If you already have a lot of custom draw-related code (e.g. `draw.getAll()`, `draw.deleteAll()`), you can keep those calls unchanged – Terra Draw implements the same methods.
+
+---
+
+## 4️⃣ Migrating **@mapbox/mapbox-gl-geocoder**
+
+Mapbox’s geocoder control expects a **Mapbox access token** and talks to the Mapbox Geocoding API. In MapLibre you must:
+
+1. **Pick an open geocoding service** (Nominatim, Photon, Pelias, MapTiler Geocoding, etc.).
+2. **Swap the plugin** to the MapLibre-compatible fork.
+3. **Remove the token** from the constructor.
+
+### 4.1 Install the MapLibre geocoder
+
+```bash
+npm install @maplibre/maplibre-gl-geocoder
+```
+
+### 4.2 Choose a backend service
+
+| Service | URL pattern (GET) | Notes |
+|---------|-------------------|-------|
+| **Nominatim (OSM)** | `https://nominatim.openstreetmap.org/search?format=geojson&q={query}` | Public instance is rate-limited; for production self-host or use a managed provider. |
+| **Photon** | `https://photon.komoot.io/api/?q={query}` | Fast, good for Europe. |
+| **MapTiler Geocoding** | `https://api.maptiler.com/geocoding/{query}.json?key=YOUR_MAPTILER_KEY` | Free tier, requires API key (not a Mapbox token). |
+| **Pelias** | `https://pelias.example.com/v1/search?text={query}` | Self-hostable, highly configurable. |
+
+Pick one and keep its base URL handy; you’ll pass it to the geocoder via the `url` option.
+
+### 4.3 Basic usage (Nominatim example)
+
+```js
+import MaplibreGeocoder from '@maplibre/maplibre-gl-geocoder';
+import '@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css';
+
+// 1️⃣ Create the geocoder instance – no accessToken needed
+const geocoder = new MaplibreGeocoder({
+  // The service URL must return GeoJSON FeatureCollection
+  // Nominatim returns GeoJSON when `format=geojson` is set
+  url: 'https://nominatim.openstreetmap.org/search?format=geojson',
+  // Optional: limit results, add placeholder, etc.
+  placeholder: 'Search places …',
+  // Nominatim requires a `User-Agent` header; the library adds it automatically in the browser.
+  // If you self-host, you may need to configure CORS on that server.
+});
+
+// 2️⃣ Add it to the map
+map.addControl(geocoder);
+```
+
+### 4.4 Using MapTiler (if you have a MapTiler key)
+
+```js
+const geocoder = new MaplibreGeocoder({
+  url: 'https://api.maptiler.com/geocoding/{query}.json?key=YOUR_MAPTILER_KEY',
+  placeholder: 'Search …',
+  // MapTiler returns GeoJSON already, so no extra parsing needed
+});
+map.addControl(geocoder);
+```
+
+### 4.5 What changed compared to the Mapbox version?
+
+| Mapbox code | MapLibre replacement |
+|-------------|----------------------|
+| `new MapboxGeocoder({ accessToken, mapboxgl: mapboxgl })` | `new MaplibreGeocoder({ url: '<service-url>' })` |
+| `geocoder.on('result', e => …)` | Same event name (`result`) – **no code change** |
+| `geocoder.addTo('#search')` | `map.addControl(geocoder)` (or keep `addTo` – the fork still supports it) |
+",PASS,1.00,,All assertions passed,
+implicit — replacing specific Mapbox plugins after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox GL JS to MapLibre. My app uses @mapbox/mapbox-gl-draw for drawing shapes and @mapbox/mapbox-gl-geocoder for the search box. What do I need to do about each of them?
+","Below is a **step-by-step migration checklist** for the two plugins you mentioned.  
+It follows the same order as the main Mapbox->MapLibre migration guide, so you can copy-paste the snippets into your existing code and keep everything working.
+
+---
+
+## 1️⃣ Quick “before → after” snapshot
+
+| Feature | Mapbox code (old) | MapLibre replacement (new) |
+|---------|-------------------|----------------------------|
+| **Drawing** | `import MapboxDraw from '@mapbox/mapbox-gl-draw'`<br>`new MapboxDraw({...})` | **Option A:** Keep `@mapbox/mapbox-gl-draw` but rename its CSS classes (`mapboxgl-` → `maplibregl-`). <br>**Option B (recommended):** Switch to **Terra Draw** (`terra-draw` + `terra-draw-maplibre-gl-adapter`). |
+| **Geocoder** | `import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder'`<br>`new MapboxGeocoder({ accessToken, ... })` | Install **@maplibre/maplibre-gl-geocoder** and point it at an open geocoding service (Nominatim, Photon, MapTiler, …). No access token is needed. |
+
+Both plugins will work after you have completed the **core migration steps** (swap the package, remove the token, point the map at a non-Mapbox style). The sections below walk you through the exact changes.
+
+---
+
+## 2️⃣ Core migration (run this first)
+
+> If you have already swapped `mapbox-gl` → `maplibre-gl` and removed `mapboxgl.accessToken`, you can skip to the plugin-specific sections.
+
+```bash
+# 1️⃣ Replace the core library
+npm uninstall mapbox-gl
+npm install maplibre-gl
+
+# 2️⃣ Install the new plugins (see sections 3 & 4)
+npm install @maplibre/maplibre-gl-geocoder terra-draw terra-draw-maplibre-gl-adapter
+# (or keep the old draw package if you prefer option A)
+```
+
+```js
+// BEFORE (Mapbox)
+import mapboxgl from 'mapbox-gl';
+import 'mapbox-gl/dist/mapbox-gl.css';
+mapboxgl.accessToken = 'YOUR_MAPBOX_TOKEN';
+
+// AFTER (MapLibre)
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+// ❌ No accessToken any more
+```
+
+```js
+// BEFORE – style URL
+const map = new mapboxgl.Map({
+  container: 'map',
+  style: 'mapbox://styles/mapbox/streets-v12',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+
+// AFTER – any non-Mapbox style (OpenFreeMap is a quick test)
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/liberty',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+```
+
+> **Tip:** If you have a custom style that you exported from Mapbox Studio, open it in **Maputnik**, replace every `mapbox://` source URL with the URL of the new tile source you plan to use, and then point `style` at that edited JSON (or host it yourself).
+
+---
+
+## 3️⃣ Migrating **@mapbox/mapbox-gl-draw**
+
+### Option A – Keep the original draw library
+
+`@mapbox/mapbox-gl-draw` works with MapLibre **as long as you rename its CSS classes**. The library itself only talks to the MapLibre API (which is a superset of the Mapbox v1 API), so no code changes are required beyond the class rename.
+
+```js
+// 1️⃣ Import the same package (still @mapbox)
+import MapboxDraw from '@mapbox/mapbox-gl-draw';
+import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
+
+// 2️⃣ Before creating the control, patch the class names
+// (run once, after the CSS has been loaded)
+Object.entries({
+  'mapboxgl-ctrl': 'maplibregl-ctrl',
+  'mapboxgl-ctrl-group': 'maplibregl-ctrl-group',
+  'mapboxgl-ctrl-draw': 'maplibregl-ctrl-draw',
+  'mapboxgl-ctrl-draw-polygon': 'maplibregl-ctrl-draw-polygon',
+  // …add any others you see in the DOM
+}).forEach(([oldCls, newCls]) => {
+  const styleSheet = document.styleSheets[0];
+  // duplicate each rule with the new selector
+  for (let i = 0; i < styleSheet.cssRules.length; i++) {
+    const rule = styleSheet.cssRules[i];
+    if (rule.selectorText && rule.selectorText.includes(oldCls)) {
+      const newSelector = rule.selectorText.replaceAll(oldCls, newCls);
+      styleSheet.insertRule(`${newSelector} { ${rule.style.cssText} }`, styleSheet.cssRules.length);
+    }
+  }
+});
+
+// 3️⃣ Create the draw control exactly as before
+const draw = new MapboxDraw({
+  displayControlsDefault: false,
+  controls: {
+    polygon: true,
+    line_string: true,
+    point: true,
+    trash: true
+  }
+});
+map.addControl(draw);
+```
+
+**What to watch for**
+
+| Symptom | Likely cause |
+|---------|--------------|
+| Toolbar icons are invisible or unclickable | CSS class rename missed – inspect the DOM for `mapboxgl-` prefixes and add them to the patch list. |
+| Keyboard shortcuts (e.g. `Delete`, number keys) don’t work | The same class rename is required for the hidden “active” styles. |
+| `map.addControl(draw)` throws “Control must be an IControl” | You are still importing the **Mapbox** version of `mapbox-gl` somewhere else; make sure all imports point to `maplibre-gl`. |
+
+### Option B – Switch to **Terra Draw** (recommended for long-term maintenance)
+
+Terra Draw is a drawing library that was built to be **map-library agnostic**. It works with MapLibre out of the box and receives active maintenance.
+
+```bash
+npm install terra-draw terra-draw-maplibre-gl-adapter
+```
+
+```js
+// 1️⃣ Import the adapter that ties Terra Draw to MapLibre
+import { MapLibreAdapter } from 'terra-draw-maplibre-gl-adapter';
+import { Draw } from 'terra-draw';
+
+// 2️⃣ Create the adapter and the draw instance
+const mapLibreAdapter = new MapLibreAdapter(map); // `map` is your MapLibre map instance
+const draw = new Draw(mapLibreAdapter, {
+  // Terra Draw options – they map 1:1 to the Mapbox-GL-Draw ones
+  controls: {
+    polygon: true,
+    lineString: true,
+    point: true,
+    trash: true
+  },
+  // optional: custom CSS class prefix (defaults to ""maplibregl-"")
+  classPrefix: 'maplibregl-'
+});
+
+// 3️⃣ Add the UI (Terra Draw ships its own CSS)
+import 'terra-draw/dist/terra-draw.css';
+map.addControl(draw);
+```
+
+**Why you might prefer Terra Draw**
+
+| Reason | Terra Draw |
+|--------|------------|
+| No CSS-class hackwork | ✅ Uses `maplibregl-` prefixes natively |
+| Actively maintained (2024-2025) | ✅ Bug fixes, TypeScript typings |
+| Same API surface (add, delete, getAll, etc.) | ✅ Drop-in for most existing code |
+| Works with MapLibre v6+ (ESM-only) | ✅ No UMD issues |
+
+If you already have a lot of custom draw-related code (e.g. `draw.getAll()`, `draw.deleteAll()`), you can keep those calls unchanged – Terra Draw implements the same methods.
+
+---
+
+## 4️⃣ Migrating **@mapbox/mapbox-gl-geocoder**
+
+Mapbox’s geocoder control expects a **Mapbox access token** and talks to the Mapbox Geocoding API. In MapLibre you must:
+
+1. **Pick an open geocoding service** (Nominatim, Photon, Pelias, MapTiler Geocoding, etc.).
+2. **Swap the plugin** to the MapLibre-compatible fork.
+3. **Remove the token** from the constructor.
+
+### 4.1 Install the MapLibre geocoder
+
+```bash
+npm install @maplibre/maplibre-gl-geocoder
+```
+
+### 4.2 Choose a backend service
+
+| Service | URL pattern (GET) | Notes |
+|---------|-------------------|-------|
+| **Nominatim (OSM)** | `https://nominatim.openstreetmap.org/search?format=geojson&q={query}` | Public instance is rate-limited; for production self-host or use a managed provider. |
+| **Photon** | `https://photon.komoot.io/api/?q={query}` | Fast, good for Europe. |
+| **MapTiler Geocoding** | `https://api.maptiler.com/geocoding/{query}.json?key=YOUR_MAPTILER_KEY` | Free tier, requires API key (not a Mapbox token). |
+| **Pelias** | `https://pelias.example.com/v1/search?text={query}` | Self-hostable, highly configurable. |
+
+Pick one and keep its base URL handy; you’ll pass it to the geocoder via the `url` option.
+
+### 4.3 Basic usage (Nominatim example)
+
+```js
+import MaplibreGeocoder from '@maplibre/maplibre-gl-geocoder';
+import '@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css';
+
+// 1️⃣ Create the geocoder instance – no accessToken needed
+const geocoder = new MaplibreGeocoder({
+  // The service URL must return GeoJSON FeatureCollection
+  // Nominatim returns GeoJSON when `format=geojson` is set
+  url: 'https://nominatim.openstreetmap.org/search?format=geojson',
+  // Optional: limit results, add placeholder, etc.
+  placeholder: 'Search places …',
+  // Nominatim requires a `User-Agent` header; the library adds it automatically in the browser.
+  // If you self-host, you may need to configure CORS on that server.
+});
+
+// 2️⃣ Add it to the map
+map.addControl(geocoder);
+```
+
+### 4.4 Using MapTiler (if you have a MapTiler key)
+
+```js
+const geocoder = new MaplibreGeocoder({
+  url: 'https://api.maptiler.com/geocoding/{query}.json?key=YOUR_MAPTILER_KEY',
+  placeholder: 'Search …',
+  // MapTiler returns GeoJSON already, so no extra parsing needed
+});
+map.addControl(geocoder);
+```
+
+### 4.5 What changed compared to the Mapbox version?
+
+| Mapbox code | MapLibre replacement |
+|-------------|----------------------|
+| `new MapboxGeocoder({ accessToken, mapboxgl: mapboxgl })` | `new MaplibreGeocoder({ url: '<service-url>' })` |
+| `geocoder.on('result', e => …)` | Same event name (`result`) – **no code change** |
+| `geocoder.addTo('#search')` | `map.addControl(geocoder)` (or keep `addTo` – the fork still supports it) |
+",PASS,1.00,,All assertions passed,
+implicit — replacing specific Mapbox plugins after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox GL JS to MapLibre. My app uses @mapbox/mapbox-gl-draw for drawing shapes and @mapbox/mapbox-gl-geocoder for the search box. What do I need to do about each of them?
+","Below is a **step-by-step migration checklist** for the two plugins you mentioned.  
+It follows the same order as the main Mapbox->MapLibre migration guide, so you can copy-paste the snippets into your existing code and keep everything working.
+
+---
+
+## 1️⃣ Quick “before → after” snapshot
+
+| Feature | Mapbox code (old) | MapLibre replacement (new) |
+|---------|-------------------|----------------------------|
+| **Drawing** | `import MapboxDraw from '@mapbox/mapbox-gl-draw'`<br>`new MapboxDraw({...})` | **Option A:** Keep `@mapbox/mapbox-gl-draw` but rename its CSS classes (`mapboxgl-` → `maplibregl-`). <br>**Option B (recommended):** Switch to **Terra Draw** (`terra-draw` + `terra-draw-maplibre-gl-adapter`). |
+| **Geocoder** | `import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder'`<br>`new MapboxGeocoder({ accessToken, ... })` | Install **@maplibre/maplibre-gl-geocoder** and point it at an open geocoding service (Nominatim, Photon, MapTiler, …). No access token is needed. |
+
+Both plugins will work after you have completed the **core migration steps** (swap the package, remove the token, point the map at a non-Mapbox style). The sections below walk you through the exact changes.
+
+---
+
+## 2️⃣ Core migration (run this first)
+
+> If you have already swapped `mapbox-gl` → `maplibre-gl` and removed `mapboxgl.accessToken`, you can skip to the plugin-specific sections.
+
+```bash
+# 1️⃣ Replace the core library
+npm uninstall mapbox-gl
+npm install maplibre-gl
+
+# 2️⃣ Install the new plugins (see sections 3 & 4)
+npm install @maplibre/maplibre-gl-geocoder terra-draw terra-draw-maplibre-gl-adapter
+# (or keep the old draw package if you prefer option A)
+```
+
+```js
+// BEFORE (Mapbox)
+import mapboxgl from 'mapbox-gl';
+import 'mapbox-gl/dist/mapbox-gl.css';
+mapboxgl.accessToken = 'YOUR_MAPBOX_TOKEN';
+
+// AFTER (MapLibre)
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+// ❌ No accessToken any more
+```
+
+```js
+// BEFORE – style URL
+const map = new mapboxgl.Map({
+  container: 'map',
+  style: 'mapbox://styles/mapbox/streets-v12',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+
+// AFTER – any non-Mapbox style (OpenFreeMap is a quick test)
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/liberty',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+```
+
+> **Tip:** If you have a custom style that you exported from Mapbox Studio, open it in **Maputnik**, replace every `mapbox://` source URL with the URL of the new tile source you plan to use, and then point `style` at that edited JSON (or host it yourself).
+
+---
+
+## 3️⃣ Migrating **@mapbox/mapbox-gl-draw**
+
+### Option A – Keep the original draw library
+
+`@mapbox/mapbox-gl-draw` works with MapLibre **as long as you rename its CSS classes**. The library itself only talks to the MapLibre API (which is a superset of the Mapbox v1 API), so no code changes are required beyond the class rename.
+
+```js
+// 1️⃣ Import the same package (still @mapbox)
+import MapboxDraw from '@mapbox/mapbox-gl-draw';
+import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
+
+// 2️⃣ Before creating the control, patch the class names
+// (run once, after the CSS has been loaded)
+Object.entries({
+  'mapboxgl-ctrl': 'maplibregl-ctrl',
+  'mapboxgl-ctrl-group': 'maplibregl-ctrl-group',
+  'mapboxgl-ctrl-draw': 'maplibregl-ctrl-draw',
+  'mapboxgl-ctrl-draw-polygon': 'maplibregl-ctrl-draw-polygon',
+  // …add any others you see in the DOM
+}).forEach(([oldCls, newCls]) => {
+  const styleSheet = document.styleSheets[0];
+  // duplicate each rule with the new selector
+  for (let i = 0; i < styleSheet.cssRules.length; i++) {
+    const rule = styleSheet.cssRules[i];
+    if (rule.selectorText && rule.selectorText.includes(oldCls)) {
+      const newSelector = rule.selectorText.replaceAll(oldCls, newCls);
+      styleSheet.insertRule(`${newSelector} { ${rule.style.cssText} }`, styleSheet.cssRules.length);
+    }
+  }
+});
+
+// 3️⃣ Create the draw control exactly as before
+const draw = new MapboxDraw({
+  displayControlsDefault: false,
+  controls: {
+    polygon: true,
+    line_string: true,
+    point: true,
+    trash: true
+  }
+});
+map.addControl(draw);
+```
+
+**What to watch for**
+
+| Symptom | Likely cause |
+|---------|--------------|
+| Toolbar icons are invisible or unclickable | CSS class rename missed – inspect the DOM for `mapboxgl-` prefixes and add them to the patch list. |
+| Keyboard shortcuts (e.g. `Delete`, number keys) don’t work | The same class rename is required for the hidden “active” styles. |
+| `map.addControl(draw)` throws “Control must be an IControl” | You are still importing the **Mapbox** version of `mapbox-gl` somewhere else; make sure all imports point to `maplibre-gl`. |
+
+### Option B – Switch to **Terra Draw** (recommended for long-term maintenance)
+
+Terra Draw is a drawing library that was built to be **map-library agnostic**. It works with MapLibre out of the box and receives active maintenance.
+
+```bash
+npm install terra-draw terra-draw-maplibre-gl-adapter
+```
+
+```js
+// 1️⃣ Import the adapter that ties Terra Draw to MapLibre
+import { MapLibreAdapter } from 'terra-draw-maplibre-gl-adapter';
+import { Draw } from 'terra-draw';
+
+// 2️⃣ Create the adapter and the draw instance
+const mapLibreAdapter = new MapLibreAdapter(map); // `map` is your MapLibre map instance
+const draw = new Draw(mapLibreAdapter, {
+  // Terra Draw options – they map 1:1 to the Mapbox-GL-Draw ones
+  controls: {
+    polygon: true,
+    lineString: true,
+    point: true,
+    trash: true
+  },
+  // optional: custom CSS class prefix (defaults to ""maplibregl-"")
+  classPrefix: 'maplibregl-'
+});
+
+// 3️⃣ Add the UI (Terra Draw ships its own CSS)
+import 'terra-draw/dist/terra-draw.css';
+map.addControl(draw);
+```
+
+**Why you might prefer Terra Draw**
+
+| Reason | Terra Draw |
+|--------|------------|
+| No CSS-class hackwork | ✅ Uses `maplibregl-` prefixes natively |
+| Actively maintained (2024-2025) | ✅ Bug fixes, TypeScript typings |
+| Same API surface (add, delete, getAll, etc.) | ✅ Drop-in for most existing code |
+| Works with MapLibre v6+ (ESM-only) | ✅ No UMD issues |
+
+If you already have a lot of custom draw-related code (e.g. `draw.getAll()`, `draw.deleteAll()`), you can keep those calls unchanged – Terra Draw implements the same methods.
+
+---
+
+## 4️⃣ Migrating **@mapbox/mapbox-gl-geocoder**
+
+Mapbox’s geocoder control expects a **Mapbox access token** and talks to the Mapbox Geocoding API. In MapLibre you must:
+
+1. **Pick an open geocoding service** (Nominatim, Photon, Pelias, MapTiler Geocoding, etc.).
+2. **Swap the plugin** to the MapLibre-compatible fork.
+3. **Remove the token** from the constructor.
+
+### 4.1 Install the MapLibre geocoder
+
+```bash
+npm install @maplibre/maplibre-gl-geocoder
+```
+
+### 4.2 Choose a backend service
+
+| Service | URL pattern (GET) | Notes |
+|---------|-------------------|-------|
+| **Nominatim (OSM)** | `https://nominatim.openstreetmap.org/search?format=geojson&q={query}` | Public instance is rate-limited; for production self-host or use a managed provider. |
+| **Photon** | `https://photon.komoot.io/api/?q={query}` | Fast, good for Europe. |
+| **MapTiler Geocoding** | `https://api.maptiler.com/geocoding/{query}.json?key=YOUR_MAPTILER_KEY` | Free tier, requires API key (not a Mapbox token). |
+| **Pelias** | `https://pelias.example.com/v1/search?text={query}` | Self-hostable, highly configurable. |
+
+Pick one and keep its base URL handy; you’ll pass it to the geocoder via the `url` option.
+
+### 4.3 Basic usage (Nominatim example)
+
+```js
+import MaplibreGeocoder from '@maplibre/maplibre-gl-geocoder';
+import '@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css';
+
+// 1️⃣ Create the geocoder instance – no accessToken needed
+const geocoder = new MaplibreGeocoder({
+  // The service URL must return GeoJSON FeatureCollection
+  // Nominatim returns GeoJSON when `format=geojson` is set
+  url: 'https://nominatim.openstreetmap.org/search?format=geojson',
+  // Optional: limit results, add placeholder, etc.
+  placeholder: 'Search places …',
+  // Nominatim requires a `User-Agent` header; the library adds it automatically in the browser.
+  // If you self-host, you may need to configure CORS on that server.
+});
+
+// 2️⃣ Add it to the map
+map.addControl(geocoder);
+```
+
+### 4.4 Using MapTiler (if you have a MapTiler key)
+
+```js
+const geocoder = new MaplibreGeocoder({
+  url: 'https://api.maptiler.com/geocoding/{query}.json?key=YOUR_MAPTILER_KEY',
+  placeholder: 'Search …',
+  // MapTiler returns GeoJSON already, so no extra parsing needed
+});
+map.addControl(geocoder);
+```
+
+### 4.5 What changed compared to the Mapbox version?
+
+| Mapbox code | MapLibre replacement |
+|-------------|----------------------|
+| `new MapboxGeocoder({ accessToken, mapboxgl: mapboxgl })` | `new MaplibreGeocoder({ url: '<service-url>' })` |
+| `geocoder.on('result', e => …)` | Same event name (`result`) – **no code change** |
+| `geocoder.addTo('#search')` | `map.addControl(geocoder)` (or keep `addTo` – the fork still supports it) |
+",PASS,1.00,,All assertions passed,
+implicit — replacing specific Mapbox plugins after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox GL JS to MapLibre. My app uses @mapbox/mapbox-gl-draw for drawing shapes and @mapbox/mapbox-gl-geocoder for the search box. What do I need to do about each of them?
+","Below is a **step-by-step migration checklist** for the two plugins you mentioned.  
+It follows the “Mapbox → MapLibre” guide, points out the exact changes you have to make, and gives ready-to-copy code snippets.
+
+---
+
+## 1️⃣ Quick sanity check – the things that are already done elsewhere
+
+| ✅ Already done? | What to verify |
+|-----------------|----------------|
+| **Package & namespace** – `mapbox-gl` → `maplibre-gl` and `mapboxgl` → `maplibregl`? | If you still have `mapboxgl.accessToken` in your code, delete it. |
+| **Style URL** – no `mapbox://…` URLs? | Use a free style (e.g. `https://tiles.openfreemap.org/styles/liberty`) or your own vector style. |
+| **CSS import** – `mapbox-gl.css` → `maplibre-gl.css`? | The class prefixes have changed (`mapboxgl-` → `maplibregl-`). |
+
+If those three items are already fixed, you can focus on the plugins.
+
+---
+
+## 2️⃣ `@mapbox/mapbox-gl-draw`
+
+### 2.1 What you can keep (with a tiny tweak)
+
+`mapbox-gl-draw` works **almost unchanged** with MapLibre because it only uses the core MapLibre API (`addControl`, `addSource`, `addLayer`, etc.). The only thing that breaks is the **CSS class prefix** (`mapboxgl-…`).  
+
+#### Fix-only-CSS-prefix approach
+
+```bash
+npm install @mapbox/mapbox-gl-draw   # keep the same package
+```
+
+```javascript
+import * as maplibregl from 'maplibre-gl';
+import MapboxDraw from '@mapbox/mapbox-gl-draw';
+import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
+import 'maplibre-gl/dist/maplibre-gl.css';
+
+// 1️⃣ Rename the CSS classes *once* before you create the control
+// (run this before any Draw UI is added to the DOM)
+document.querySelectorAll('[class*=""mapboxgl-""]').forEach(el => {
+  el.className = el.className.replace(/mapboxgl-/g, 'maplibregl-');
+});
+
+// 2️⃣ Initialise the map (already using maplibregl)
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/liberty',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+
+// 3️⃣ Add the draw control
+const draw = new MapboxDraw({
+  displayControlsDefault: false,
+  controls: {
+    polygon: true,
+    line_string: true,
+    point: true,
+    trash: true
+  }
+});
+map.addControl(draw);
+```
+
+**Why this works**
+
+* The library never touches the Mapbox token or any Mapbox-only endpoint.  
+* All map-API calls (`addSource`, `addLayer`, `on`, …) are identical in MapLibre.  
+* The only visual breakage is the CSS prefix; the snippet above rewrites any existing `mapboxgl-` class to `maplibregl-` **once** (you can also do it with a simple CSS rule: ` .mapboxgl- → .maplibregl- `, but the JS rewrite guarantees the control’s internal CSS is updated).
+
+#### When to prefer a dedicated MapLibre draw library?
+
+If you want a library that ships with the correct class names out-of-the-box, or you plan to use newer MapLibre-only features (e.g. `setSky`, 3-D terrain), consider **Terra Draw**:
+
+| Feature | Terra Draw | mapbox-gl-draw (patched) |
+|---------|------------|--------------------------|
+| Native `maplibregl-` CSS | ✅ | ❌ (needs rewrite) |
+| Active development for MapLibre | ✅ | ❌ (maintenance mode) |
+| Same API surface (addControl, `draw.getAll()`, etc.) | Very similar | Identical |
+
+**Installation & usage**
+
+```bash
+npm install terra-draw terra-draw-maplibre-gl-adapter
+```
+
+```javascript
+import * as maplibregl from 'maplibre-gl';
+import { TerraDrawMapLibreGLAdapter } from 'terra-draw-maplibre-gl-adapter';
+import { TerraDrawPolygonMode } from 'terra-draw';
+
+// 1️⃣ Initialise the map (same as before)
+const map = new maplibregl.Map({ … });
+
+// 2️⃣ Initialise Terra Draw
+const draw = new TerraDrawMapLibreGLAdapter({
+  map,
+  modes: [new TerraDrawPolygonMode()],
+  // optional: custom UI container, keybindings, etc.
+});
+
+draw.start();   // adds the UI and activates drawing
+```
+
+*If you already have a lot of code that talks to `draw` (e.g. `draw.getAll()`, `draw.deleteAll()`), the **patched `mapbox-gl-draw`** route is the fastest path. If you are starting fresh or want a library that will keep up with MapLibre releases, go with Terra Draw.*
+
+---
+
+## 3️⃣ `@mapbox/mapbox-gl-geocoder`
+
+### 3.1 Why you must replace it
+
+`mapbox-gl-geocoder` talks to **Mapbox’s Geocoding API** and injects the Mapbox access token into every request. After you removed `mapboxgl.accessToken`, the control will start returning **401/403** errors.
+
+### 3.2 MapLibre-native replacement
+
+The community maintains a drop-in fork that works with any geocoding service:
+
+```bash
+npm install @maplibre/maplibre-gl-geocoder
+```
+
+```javascript
+import * as maplibregl from 'maplibre-gl';
+import MapLibreGeocoder from '@maplibre/maplibre-gl-geocoder';
+import '@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css';
+
+// Choose a backend – the examples below use the free public Nominatim instance.
+// For production you should self-host Nominatim or use a commercial provider
+// (MapTiler, Pelias, Photon, etc.) and respect their usage policy.
+
+const geocoder = new MapLibreGeocoder({
+  // ----> IMPORTANT: set the endpoint you want to query
+  // Example: OpenStreetMap Nominatim (public demo, low-volume only)
+  //   https://nominatim.openstreetmap.org/search?format=geojson&q={query}
+  // For a production key-less service you could use:
+  //   https://photon.komoot.io/api/?q={query}
+  // Or a paid service like MapTiler Geocoding:
+  //   url: 'https://api.maptiler.com/geocoding/{query}.json?key=YOUR_KEY'
+  url: 'https://nominatim.openstreetmap.org/search?format=geojson&q={query}',
+  // Optional: limit results, language, etc.
+  limit: 5,
+  placeholder: 'Search places…',
+  // If you use a service that returns GeoJSON FeatureCollection (Nominatim does)
+  // you can keep the default `render` function.
+});
+
+const map = new maplibregl.Map({ … });
+map.addControl(geocoder);
+```
+
+#### Switching to a different provider
+
+| Provider | How to configure the URL (template) | Notes |
+|----------|--------------------------------------|-------|
+| **Nominatim (OSM)** | `https://nominatim.openstreetmap.org/search?format=geojson&q={query}` | Public demo is **rate-limited**; add `&addressdetails=1` if you need extra fields. |
+| **Photon** | `https://photon.komoot.io/api/?q={query}` | Returns GeoJSON, no API key. |
+| **MapTiler Geocoding** | `https://api.maptiler.com/geocoding/{query}.json?key=YOUR_KEY` | Requires a MapTiler API key; free tier available. |
+| **Pelias** (self-hosted) | `https://YOUR_PELIAS_HOST/v1/search?text={query}` | Returns GeoJSON. |
+| **OpenRouteService (search)** | `https://api.openrouteservice.org/geocode/search?api_key=YOUR_KEY&text={query}` | Returns a custom JSON; you’ll need a small `transformResponse` function (see docs). |
+
+If you already have a **Mapbox token** and want to keep using the Mapbox Geocoding endpoint (e.g. for a short-term migration), you can still use `@maplibre/maplibre-gl-geocoder` by pointing it at the Mapbox endpoint:
+
+```javascript
+new MapLibreGeocoder({
+  url: 'https://api.mapbox.com/geocoding/v5/mapbox.places/{query}.json?access_token=YOUR_TOKEN',
+  // the rest of the options stay the same
+});
+```
+
+But this defeats the purpose of moving off Mapbox, so we recommend switching to an open service.
+
+### 3.3 CSS class rename (optional)
+
+`@mapbox/mapbox-gl-geocoder` ships CSS that uses the `mapboxgl-` prefix. The MapLibre fork already ships a **MapLibre-compatible stylesheet**, so you only need to import the new CSS:
+
+```javascript
+import '@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css';
+```
+
+If you ever keep the old package for a short period, you can also rewrite the class names the same way we did for Draw (search-replace `mapboxgl-` → `maplibregl-`).
+
+---
+
+## 4️⃣ Full minimal example (both plugins together)
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>MapLibre + Draw + Geocoder</title>
+  <link href=""https://unpkg.com/maplibre-gl@^6/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <link href=""https://unpkg.com/@maplibre/maplibre-gl-geocoder@^1/dist/maplibre-gl-geocoder.css"" rel=""stylesheet"" />
+  <link href=""https://unpkg.com/@mapbox/mapbox-gl-draw@^1/dist/mapbox-gl-draw.css"" rel=""stylesheet"" />
+  <style>
+    #map { position:absolute; top:0; bottom:0; width:100%; }
+  </style>
+</head>
+<body>
+<div id=""map""></div>
+
+<script type=""module"">
+  import * as maplibregl from 'https://unpkg.com/maplibre-gl@^6/dist/maplibre-gl.mjs';
+  import MapboxDraw from 'https://unpkg.com/@mapbox/mapbox-gl-draw@^1/dist/mapbox-gl-draw.mjs';
+  import MapLibreGeocoder from 'https://unpkg.com/@maplibre/maplibre-gl-geocoder@^1/dist/maplibre-gl-geocoder.mjs';
+
+  // ---- 1️⃣ Fix CSS prefixes for Draw (only needed while using the old package)
+  document.querySelectorAll('[class*=""mapboxgl-""]').forEach(el => {
+    el.className = el.className.replace(/mapboxgl-/g, 'maplibregl-');
+  });
+
+  // ---- 2️⃣ Initialise the map
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://tiles.openfreemap.org/styles/liberty',
+    center: [-122.42, 37.78],
+    zoom: 12
+  });
+
+  // ---- 3️⃣ Add",PASS,1.00,,All assertions passed,
+implicit — replacing specific Mapbox plugins after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox GL JS to MapLibre. My app uses @mapbox/mapbox-gl-draw for drawing shapes and @mapbox/mapbox-gl-geocoder for the search box. What do I need to do about each of them?
+","Below is a **step-by-step migration checklist** for the two plugins you mentioned.  
+It follows the same order as the main Mapbox->MapLibre migration guide, so you can copy-paste the snippets into your existing code and keep everything working.
+
+---
+
+## 1️⃣ Quick “before → after” snapshot
+
+| Feature | Mapbox code (old) | MapLibre replacement (new) |
+|---------|-------------------|----------------------------|
+| **Drawing** | `import MapboxDraw from '@mapbox/mapbox-gl-draw'`<br>`new MapboxDraw({...})` | **Option A:** Keep `@mapbox/mapbox-gl-draw` but rename its CSS classes (`mapboxgl-` → `maplibregl-`). <br>**Option B (recommended):** Switch to **Terra Draw** (`terra-draw` + `terra-draw-maplibre-gl-adapter`). |
+| **Geocoder** | `import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder'`<br>`new MapboxGeocoder({ accessToken, ... })` | Install **@maplibre/maplibre-gl-geocoder** and point it at an open geocoding service (Nominatim, Photon, MapTiler, …). No access token is needed. |
+
+Both plugins will work after you have completed the **core migration steps** (swap the package, remove the token, point the map at a non-Mapbox style). The sections below walk you through the exact changes.
+
+---
+
+## 2️⃣ Core migration (run this first)
+
+> If you have already swapped `mapbox-gl` → `maplibre-gl` and removed `mapboxgl.accessToken`, you can skip to the plugin-specific sections.
+
+```bash
+# 1️⃣ Replace the core library
+npm uninstall mapbox-gl
+npm install maplibre-gl
+
+# 2️⃣ Install the new plugins (see sections 3 & 4)
+npm install @maplibre/maplibre-gl-geocoder terra-draw terra-draw-maplibre-gl-adapter
+# (or keep the old draw package if you prefer option A)
+```
+
+```js
+// BEFORE (Mapbox)
+import mapboxgl from 'mapbox-gl';
+import 'mapbox-gl/dist/mapbox-gl.css';
+mapboxgl.accessToken = 'YOUR_MAPBOX_TOKEN';
+
+// AFTER (MapLibre)
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+// ❌ No accessToken any more
+```
+
+```js
+// BEFORE – style URL
+const map = new mapboxgl.Map({
+  container: 'map',
+  style: 'mapbox://styles/mapbox/streets-v12',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+
+// AFTER – any non-Mapbox style (OpenFreeMap is a quick test)
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/liberty',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+```
+
+> **Tip:** If you have a custom style that you exported from Mapbox Studio, open it in **Maputnik**, replace every `mapbox://` source URL with the URL of the new tile source you plan to use, and then point `style` at that edited JSON (or host it yourself).
+
+---
+
+## 3️⃣ Migrating **@mapbox/mapbox-gl-draw**
+
+### Option A – Keep the original draw library
+
+`@mapbox/mapbox-gl-draw` works with MapLibre **as long as you rename its CSS classes**. The library itself only talks to the MapLibre API (which is a superset of the Mapbox v1 API), so no code changes are required beyond the class rename.
+
+```js
+// 1️⃣ Import the same package (still @mapbox)
+import MapboxDraw from '@mapbox/mapbox-gl-draw';
+import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
+
+// 2️⃣ Before creating the control, patch the class names
+// (run once, after the CSS has been loaded)
+Object.entries({
+  'mapboxgl-ctrl': 'maplibregl-ctrl',
+  'mapboxgl-ctrl-group': 'maplibregl-ctrl-group',
+  'mapboxgl-ctrl-draw': 'maplibregl-ctrl-draw',
+  'mapboxgl-ctrl-draw-polygon': 'maplibregl-ctrl-draw-polygon',
+  // …add any others you see in the DOM
+}).forEach(([oldCls, newCls]) => {
+  const styleSheet = document.styleSheets[0];
+  // duplicate each rule with the new selector
+  for (let i = 0; i < styleSheet.cssRules.length; i++) {
+    const rule = styleSheet.cssRules[i];
+    if (rule.selectorText && rule.selectorText.includes(oldCls)) {
+      const newSelector = rule.selectorText.replaceAll(oldCls, newCls);
+      styleSheet.insertRule(`${newSelector} { ${rule.style.cssText} }`, styleSheet.cssRules.length);
+    }
+  }
+});
+
+// 3️⃣ Create the draw control exactly as before
+const draw = new MapboxDraw({
+  displayControlsDefault: false,
+  controls: {
+    polygon: true,
+    line_string: true,
+    point: true,
+    trash: true
+  }
+});
+map.addControl(draw);
+```
+
+**What to watch for**
+
+| Symptom | Likely cause |
+|---------|--------------|
+| Toolbar icons are invisible or unclickable | CSS class rename missed – inspect the DOM for `mapboxgl-` prefixes and add them to the patch list. |
+| Keyboard shortcuts (e.g. `Delete`, number keys) don’t work | The same class rename is required for the hidden “active” styles. |
+| `map.addControl(draw)` throws “Control must be an IControl” | You are still importing the **Mapbox** version of `mapbox-gl` somewhere else; make sure all imports point to `maplibre-gl`. |
+
+### Option B – Switch to **Terra Draw** (recommended for long-term maintenance)
+
+Terra Draw is a drawing library that was built to be **map-library agnostic**. It works with MapLibre out of the box and receives active maintenance.
+
+```bash
+npm install terra-draw terra-draw-maplibre-gl-adapter
+```
+
+```js
+// 1️⃣ Import the adapter that ties Terra Draw to MapLibre
+import { MapLibreAdapter } from 'terra-draw-maplibre-gl-adapter';
+import { Draw } from 'terra-draw';
+
+// 2️⃣ Create the adapter and the draw instance
+const mapLibreAdapter = new MapLibreAdapter(map); // `map` is your MapLibre map instance
+const draw = new Draw(mapLibreAdapter, {
+  // Terra Draw options – they map 1:1 to the Mapbox-GL-Draw ones
+  controls: {
+    polygon: true,
+    lineString: true,
+    point: true,
+    trash: true
+  },
+  // optional: custom CSS class prefix (defaults to ""maplibregl-"")
+  classPrefix: 'maplibregl-'
+});
+
+// 3️⃣ Add the UI (Terra Draw ships its own CSS)
+import 'terra-draw/dist/terra-draw.css';
+map.addControl(draw);
+```
+
+**Why you might prefer Terra Draw**
+
+| Reason | Terra Draw |
+|--------|------------|
+| No CSS-class hackwork | ✅ Uses `maplibregl-` prefixes natively |
+| Actively maintained (2024-2025) | ✅ Bug fixes, TypeScript typings |
+| Same API surface (add, delete, getAll, etc.) | ✅ Drop-in for most existing code |
+| Works with MapLibre v6+ (ESM-only) | ✅ No UMD issues |
+
+If you already have a lot of custom draw-related code (e.g. `draw.getAll()`, `draw.deleteAll()`), you can keep those calls unchanged – Terra Draw implements the same methods.
+
+---
+
+## 4️⃣ Migrating **@mapbox/mapbox-gl-geocoder**
+
+Mapbox’s geocoder control expects a **Mapbox access token** and talks to the Mapbox Geocoding API. In MapLibre you must:
+
+1. **Pick an open geocoding service** (Nominatim, Photon, Pelias, MapTiler Geocoding, etc.).
+2. **Swap the plugin** to the MapLibre-compatible fork.
+3. **Remove the token** from the constructor.
+
+### 4.1 Install the MapLibre geocoder
+
+```bash
+npm install @maplibre/maplibre-gl-geocoder
+```
+
+### 4.2 Choose a backend service
+
+| Service | URL pattern (GET) | Notes |
+|---------|-------------------|-------|
+| **Nominatim (OSM)** | `https://nominatim.openstreetmap.org/search?format=geojson&q={query}` | Public instance is rate-limited; for production self-host or use a managed provider. |
+| **Photon** | `https://photon.komoot.io/api/?q={query}` | Fast, good for Europe. |
+| **MapTiler Geocoding** | `https://api.maptiler.com/geocoding/{query}.json?key=YOUR_MAPTILER_KEY` | Free tier, requires API key (not a Mapbox token). |
+| **Pelias** | `https://pelias.example.com/v1/search?text={query}` | Self-hostable, highly configurable. |
+
+Pick one and keep its base URL handy; you’ll pass it to the geocoder via the `url` option.
+
+### 4.3 Basic usage (Nominatim example)
+
+```js
+import MaplibreGeocoder from '@maplibre/maplibre-gl-geocoder';
+import '@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css';
+
+// 1️⃣ Create the geocoder instance – no accessToken needed
+const geocoder = new MaplibreGeocoder({
+  // The service URL must return GeoJSON FeatureCollection
+  // Nominatim returns GeoJSON when `format=geojson` is set
+  url: 'https://nominatim.openstreetmap.org/search?format=geojson',
+  // Optional: limit results, add placeholder, etc.
+  placeholder: 'Search places …',
+  // Nominatim requires a `User-Agent` header; the library adds it automatically in the browser.
+  // If you self-host, you may need to configure CORS on that server.
+});
+
+// 2️⃣ Add it to the map
+map.addControl(geocoder);
+```
+
+### 4.4 Using MapTiler (if you have a MapTiler key)
+
+```js
+const geocoder = new MaplibreGeocoder({
+  url: 'https://api.maptiler.com/geocoding/{query}.json?key=YOUR_MAPTILER_KEY',
+  placeholder: 'Search …',
+  // MapTiler returns GeoJSON already, so no extra parsing needed
+});
+map.addControl(geocoder);
+```
+
+### 4.5 What changed compared to the Mapbox version?
+
+| Mapbox code | MapLibre replacement |
+|-------------|----------------------|
+| `new MapboxGeocoder({ accessToken, mapboxgl: mapboxgl })` | `new MaplibreGeocoder({ url: '<service-url>' })` |
+| `geocoder.on('result', e => …)` | Same event name (`result`) – **no code change** |
+| `geocoder.addTo('#search')` | `map.addControl(geocoder)` (or keep `addTo` – the fork still supports it) |
+",PASS,1.00,,All assertions passed,
+implicit — replacing specific Mapbox plugins after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox GL JS to MapLibre. My app uses @mapbox/mapbox-gl-draw for drawing shapes and @mapbox/mapbox-gl-geocoder for the search box. What do I need to do about each of them?
+","Below is a **step-by-step migration checklist** for the two plugins you mentioned.  
+It follows the “Mapbox → MapLibre” guide, so you’ll see exactly what to change, why it’s needed, and a small working example for each plugin.
+
+---
+
+## 1️⃣ Quick “before → after” summary
+
+| Feature | Mapbox package / class | MapLibre replacement | What you must change |
+|---------|------------------------|----------------------|----------------------|
+| **Draw** | `@mapbox/mapbox-gl-draw` (class `MapboxDraw`) | **Option A:** keep the same package but rename its CSS classes (`mapboxgl-` → `maplibregl-`). <br>**Option B:** switch to **Terra Draw** (`terra-draw` + `terra-draw-maplibre-gl-adapter`). | • Install the new package (or keep the old one). <br>• Update import path (`import MapboxDraw from '@mapbox/mapbox-gl-draw'`). <br>• If you keep the old package, change the CSS class prefix **once** before creating the control. |
+| **Geocoder** | `@mapbox/mapbox-gl-geocoder` (class `MapboxGeocoder`) | `@maplibre/maplibre-gl-geocoder` (class `MapLibreGeocoder`) | • Install the MapLibre fork. <br>• Swap the import. <br>• Point the geocoder at a **non-Mapbox** search service (e.g. Nominatim, Photon, MapTiler Geocoding). <br>• Remove any `accessToken` usage. |
+
+Both plugins will work with a MapLibre map **once the namespace (`mapboxgl` → `maplibregl`) and the service URLs are fixed**.
+
+---
+
+## 2️⃣ Install the new packages
+
+```bash
+# Core MapLibre
+npm install maplibre-gl
+
+# Draw – choose ONE of the two options
+# A) Keep the original Mapbox Draw (just rename CSS)
+npm install @mapbox/mapbox-gl-draw   # already present, keep it
+
+# B) Switch to Terra Draw (recommended for long-term maintenance)
+npm install terra-draw terra-draw-maplibre-gl-adapter
+
+# Geocoder – MapLibre fork
+npm install @maplibre/maplibre-gl-geocoder
+```
+
+> **Tip:** If you are using a CDN, replace the script tags for the old plugins with the new ones (or the same URLs if you keep the old draw package). The MapLibre geocoder is published as an ES-module, so you’ll typically import it from your bundle rather than load it via a `<script>` tag.
+
+---
+
+## 3️⃣ Update the MapLibre import (once for the whole app)
+
+```javascript
+// BEFORE (Mapbox)
+import mapboxgl from 'mapbox-gl';
+import 'mapbox-gl/dist/mapbox-gl.css';
+
+// AFTER (MapLibre v6+)
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+```
+
+> **Remember:** Remove any `mapboxgl.accessToken = 'YOUR_TOKEN'` line – MapLibre does **not** use a Mapbox token.
+
+---
+
+## 4️⃣ Plugin A – Drawing shapes
+
+### Option A – Keep `@mapbox/mapbox-gl-draw`
+
+The draw library itself does **not** talk to any Mapbox service, so it works with MapLibre once the CSS class prefix is corrected.
+
+#### 4.A.1 Rename the CSS prefix (run **once**, before you create the control)
+
+```javascript
+// Must be executed before `new MapboxDraw()`
+import MapboxDraw from '@mapbox/mapbox-gl-draw';
+
+// Change the internal class prefix
+MapboxDraw.constants = {
+  ...MapboxDraw.constants,
+  // The library stores the prefix in `constants.classes`
+  // (Mapbox GL JS v1.x used `mapboxgl-`, MapLibre uses `maplibregl-`)
+  classes: Object.fromEntries(
+    Object.entries(MapboxDraw.constants.classes).map(
+      ([key, value]) => [key, value.replace(/^mapboxgl-/, 'maplibregl-')]
+    )
+  )
+};
+```
+
+> **Why this works:** The draw control only uses the class names for styling and for click-hit testing. Changing the prefix makes the control’s DOM match the MapLibre CSS (`.maplibregl-ctrl`, `.maplibregl-canvas`, etc.).
+
+#### 4.A.2 Use the control exactly as you did before
+
+```javascript
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/liberty', // any non-Mapbox style
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+
+const draw = new MapboxDraw({
+  displayControlsDefault: false,
+  controls: {
+    polygon: true,
+    line_string: true,
+    point: true,
+    trash: true
+  }
+});
+
+map.addControl(draw);
+```
+
+#### 4.A.3 Common pitfalls & fixes
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| Toolbar icons are missing or unstyled | CSS still references `.mapboxgl-` classes | Ensure the prefix-rename code ran **before** `new MapboxDraw()` and that you imported `maplibre-gl.css`. |
+| Clicks on the draw toolbar do nothing | The control’s container is still hidden by a `mapboxgl-` selector in your own CSS | Search your stylesheet for `mapboxgl-` and replace with `maplibregl-`. |
+| `draw.deleteAll()` throws “not a function” | You imported the wrong version (e.g., a newer `@mapbox/mapbox-gl-draw` that expects Mapbox GL v2) | Pin the draw version to `^1.4.2` (the last release that works with the v1-style API) or switch to Terra Draw (Option B). |
+
+---
+
+### Option B – Switch to **Terra Draw** (recommended)
+
+Terra Draw is a community-maintained drawing library that works with **any** MapLibre-compatible map (Mapbox GL, MapLibre GL, MapLibre GL Native, etc.). It avoids the CSS-prefix hack and receives active updates.
+
+#### 4.B.1 Install & import
+
+```bash
+npm install terra-draw terra-draw-maplibre-gl-adapter
+```
+
+```javascript
+import { TerraDrawMapLibreGLAdapter } from 'terra-draw-maplibre-gl-adapter';
+import { TerraDraw } from 'terra-draw';
+```
+
+#### 4.B.2 Create the adapter and the draw instance
+
+```javascript
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/liberty',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+
+const adapter = new TerraDrawMapLibreGLAdapter({
+  map: map,
+  // optional: you can pass a custom `mode` array to enable/disable tools
+});
+
+const draw = new TerraDraw(adapter, {
+  modes: [
+    // enable the tools you need
+    'draw_polygon',
+    'draw_line_string',
+    'draw_point',
+    'modify',
+    'delete',
+    'cut',
+    'rotate',
+    'scale',
+    'translate'
+  ]
+});
+
+draw.start(); // activates the UI
+```
+
+#### 4.B.3 UI – you can use the built-in toolbar or roll your own
+
+Terra Draw ships a **default toolbar** that you can drop into the page:
+
+```html
+<div id=""toolbar""></div>
+```
+
+```javascript
+draw.setToolbarContainer(document.getElementById('toolbar'));
+```
+
+If you already have a custom toolbar, just call the corresponding mode methods:
+
+```javascript
+document.getElementById('btn-polygon').addEventListener('click', () => draw.setMode('draw_polygon'));
+document.getElementById('btn-delete').addEventListener('click', () => draw.setMode('delete'));
+```
+
+#### 4.B.4 Differences you should know
+
+| Mapbox Draw | Terra Draw |
+|-------------|------------|
+| Uses `mapboxgl-` CSS prefix (needs rename) | No CSS prefix – uses its own stylesheet (`terra-draw.css`) |
+| API: `draw.deleteAll()`, `draw.getAll()` | API: `draw.deleteAll()`, `draw.getAllFeatures()` (similar) |
+| Limited to polygon/line/point | Supports many more edit modes (rotate, scale, cut, etc.) |
+| No built-in “undo/redo” | Has undo/redo out of the box |
+
+If you only need the basic polygon/line/point tools, either option works. For a future-proof codebase, **Terra Draw** is the cleaner choice.
+
+---
+
+## 5️⃣ Plugin B – Geocoder (search box)
+
+Mapbox’s geocoder talks to the **Mapbox Geocoding API**, which requires a token. In MapLibre you must point the control at a **different geocoding service** and use the MapLibre-forked control.
+
+### 5.1 Install the MapLibre geocoder
+
+```bash
+npm install @maplibre/maplibre-gl-geocoder
+```
+
+### 5.2 Choose a backend service
+
+| Service | URL pattern (example) | Usage notes |
+|---------|-----------------------|-------------|
+| **Nominatim (OpenStreetMap)** | `https://nominatim.openstreetmap.org/search?format=geojson&q={query}` | Free for low-volume, requires `User-Agent`/`Referer` header. For production, self-host or use a managed provider. |
+| **Photon (Komoot)** | `https://photon.komoot.io/api/?q={query}` | Similar limits to Nominatim. |
+| **MapTiler Geocoding** | `https://api.maptiler.com/geocoding/{query}.json?key=YOUR_KEY` | Requires a MapTiler API key (free tier available). |
+| **Pelias** | `https://pelias.example.com/v1/search?text={query}` | Self-hostable, highly configurable. |
+
+Pick one and keep its **endpoint URL** handy; you’ll pass it to the geocoder constructor.
+
+### 5.3 Import and instantiate
+
+```javascript
+import { MapLibreGeocoder } from '@maplibre/maplibre-gl-geocoder';
+import '@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css';
+
+// Example using Nominatim (no API key)
+const geocoder = new MapLibreGeocoder({
+  // The `url` option overrides the default Mapbox endpoint
+  url: 'https://nominatim.openstreetmap.org/search',
+  // Nominatim returns GeoJSON, so we tell the control to expect that format
+  // (the control auto-detects `format=geojson` if you add it to the URL)
+  // You can also set `placeholder`, `bbox`, `countries`, etc.
+  placeholder: 'Search places…',
+  // Optional: limit results, bias to a region, etc.
+  // See the geocoder docs for all options.
+});
+```
+
+> **Important:** The MapLibre geocoder **does not** automatically add `format=geojson`. If you use Nominatim, add it yourself:
+
+```javascript
+const geocoder = new MapLibreGeocoder({
+  url: 'https://nominatim.openstreetmap.org/search?format=geojson',
+  // other options…
+});
+```
+
+### 5.4 Add the control to the map
+
+```javascript",PASS,1.00,,All assertions passed,
+implicit — replacing specific Mapbox plugins after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox GL JS to MapLibre. My app uses @mapbox/mapbox-gl-draw for drawing shapes and @mapbox/mapbox-gl-geocoder for the search box. What do I need to do about each of them?
+","Below is a concise “migration checklist” for the two plugins you mentioned, plus the extra steps you’ll need to take after you have swapped the core **Mapbox GL JS** library for **MapLibre GL JS**.
+
+---
+
+## 1️⃣ General prep (do this first)
+
+| What | How |
+|------|-----|
+| **Remove the Mapbox token** | Delete any `mapboxgl.accessToken = '…'` line. |
+| **Swap the core library** | `npm uninstall mapbox-gl && npm install maplibre-gl`  <br>Import it as `import * as maplibregl from 'maplibre-gl';` and change every `mapboxgl` reference to `maplibregl`. |
+| **Replace the style URL** | Use a non-Mapbox style (e.g. `https://tiles.openfreemap.org/styles/liberty` or a style you host yourself). |
+| **Update CSS class prefixes** | `mapboxgl-` → `maplibregl-` (e.g. `.mapboxgl-ctrl` → `.maplibregl-ctrl`). |
+
+Once the map itself loads with a valid style, you can focus on the plugins.
+
+---
+
+## 2️⃣ `@mapbox/mapbox-gl-draw`
+
+### What you need to know
+* The original **Mapbox Draw** library is still published under the `@mapbox` scope, but it expects the Mapbox CSS class prefix (`mapboxgl-…`) and it ships with a sprite that references Mapbox-hosted images.
+* It **does not depend on a Mapbox token**, so the only things that break after the core swap are:
+  1. **CSS class names** (the control’s toolbar is hidden because the selector doesn’t match).
+  2. **Sprite / icon URLs** (if you rely on the default icons that are hosted on `api.mapbox.com`).
+
+### Two practical paths
+
+| Path | When to choose it | Steps |
+|------|-------------------|-------|
+| **A. Keep using `@mapbox/mapbox-gl-draw`** (quickest) | You already have a lot of Draw-specific code and you just need the UI to appear. | 1. **Patch the CSS class prefix** right after you import the library: <br>```js\nimport MapboxDraw from '@mapbox/mapbox-gl-draw';\n// Change the internal class prefix before you instantiate the control\nMapboxDraw.prototype._uiClass = 'maplibregl-ctrl-draw'; // optional – see note below\n```<br>2. **Override the default CSS** (or copy the original CSS and replace the prefixes): <br>```css\n/* mapbox-gl-draw.css → maplibre-gl-draw.css */\n.mapboxgl-ctrl-draw { /* old */ }\n.maplibregl-ctrl-draw { /* new – copy the rules */ }\n```<br>3. **Replace the sprite URLs** if you see 404s for the toolbar icons. The default sprite lives at `https://api.mapbox.com/mapbox-gl-draw/v1.4.2/sprite.png`. Download the sprite sheet (or use the one from the repo) and host it yourself, then point the control at it: <br>```js\nconst draw = new MapboxDraw({\n  displayControlsDefault: false,\n  controls: { polygon: true, trash: true },\n  styles: [], // optional – you can keep the default style JSON\n  // tell the control where the sprite lives (relative to your page)\n  // the property name is `styles` → `spriteUrl` in newer versions\n  // if you’re on v1.4.x you can set it via CSS `background-image`\n});\n```<br>4. **Add the control** as usual: <br>```js\nmap.addControl(draw, 'top-left');\n```<br>**Result** – The toolbar works, shortcuts (Delete, number keys) work, and you keep the same Draw API (`draw.deleteAll()`, `draw.getAll()`, etc.). |
+| **B. Switch to a MapLibre-native drawing library** | You prefer a library that ships with MapLibre-compatible class names and sprites, or you want a more actively maintained fork. | 1. **Install Terra Draw** (the official MapLibre drawing library): <br>```bash\nnpm install terra-draw @terra-draw/maplibre-gl-adapter\n```<br>2. **Create the adapter** (it bridges Terra Draw to MapLibre): <br>```js\nimport { MapLibreAdapter } from '@terra-draw/maplibre-gl-adapter';\nimport { Draw } from 'terra-draw';\n\nconst draw = new Draw({\n  // any Terra-Draw options you need (e.g. modes, styles)\n});\n\nmap.addControl(new MapLibreAdapter(draw), 'top-left');\n```<br>3. **Use the same API** – Terra Draw implements the same high-level methods (`draw.getAll()`, `draw.deleteAll()`, `draw.changeMode('draw_polygon')`, etc.) so you can keep most of your existing code unchanged. <br>4. **Styling** – Terra Draw ships its own CSS that already uses the `maplibregl-` prefix, so you just import it: <br>```js\nimport 'terra-draw/dist/terra-draw.css';\n```<br>**Result** – Full MapLibre-native UI, no need to rewrite drawing logic. |
+
+#### Which path to pick?
+* **If you have a small project or a prototype** – Path A is fastest. Just rename the CSS prefixes and host the sprite yourself.
+* **If you want long-term maintenance, better TypeScript support, or a library that follows MapLibre releases** – Path B (Terra Draw) is the recommended route.
+
+---
+
+## 3️⃣ `@mapbox/mapbox-gl-geocoder`
+
+### What you need to know
+* The original **Mapbox Geocoder** control talks to the Mapbox Geocoding API and therefore requires a token.
+* The UI itself (HTML, CSS) is generic, but the control’s default CSS uses the `mapboxgl-` prefix and the default sprite URLs point at `api.mapbox.com`.
+
+### Migration options
+
+| Option | When to choose it | Steps |
+|--------|-------------------|-------|
+| **A. Keep the same UI but swap the backend** | You like the look of the Mapbox control and only need a free/open geocoder. | 1. **Install the MapLibre-compatible wrapper**: <br>```bash\nnpm install @maplibre/maplibre-gl-geocoder\n```<br>2. **Pick a geocoding service** (e.g. Nominatim, Photon, Pelias, or MapTiler Geocoding). Most of these expose a `GET /search?q=…` endpoint that returns GeoJSON-like results. <br>3. **Create the control** and point it at the service: <br>```js\nimport MapLibreGeocoder from '@maplibre/maplibre-gl-geocoder';\n\nconst geocoder = new MapLibreGeocoder({\n  // Example using the public Nominatim instance (low-volume only)\n  url: 'https://nominatim.openstreetmap.org/search',\n  // Nominatim expects `format=json` and `addressdetails=1`\n  queryParams: { format: 'json', addressdetails: 1 },\n  // Optional: add your own `accessToken` if you use a paid provider\n  // accessToken: 'YOUR_MAPTILER_TOKEN',\n  // The control still uses the same CSS class prefix (`maplibregl-ctrl-geocoder`)\n});\n\nmap.addControl(geocoder);\n```<br>4. **Adjust the response parser** if the service’s JSON shape differs from Mapbox’s. The wrapper accepts a `transformResponse` function: <br>```js\nconst geocoder = new MapLibreGeocoder({\n  url: 'https://nominatim.openstreetmap.org/search',\n  queryParams: { format: 'json', addressdetails: 1 },\n  transformResponse: (response) => {\n    // Convert Nominatim’s array of results into the format expected by the control\n    return response.map(r => ({\n      place_name: r.display_name,\n      center: [parseFloat(r.lon), parseFloat(r.lat)],\n      // any other properties you need\n    }));\n  }\n});\n```<br>5. **CSS** – The MapLibre wrapper ships a CSS file that already uses the `maplibregl-` prefix, so just import it: <br>```js\nimport '@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css';\n``` |
+| **B. Switch to a completely different UI library** | You want a different look-and-feel, or you already have a UI framework (React, Vue, etc.) that provides its own autocomplete component. | 1. **Use a generic autocomplete** (e.g. `react-select`, `autocomplete.js`) and call the geocoding service directly from your own code. <br>2. **Render the result** on the map with `map.flyTo({center: [lon, lat]})` or by adding a marker. <br>3. **No extra MapLibre-specific plugin needed** – you just need to handle the HTTP request and UI yourself. |
+| **C. Keep the original `@mapbox/mapbox-gl-geocoder`** (not recommended) | You have a hard-coded dependency that you cannot change quickly. | 1. **Remove the token** – the control will still try to call `https://api.mapbox.com/geocoding/v5/...` and will get a 401. <br>2. **Override the endpoint** by passing a custom `url` option (the same as in option A). This works because the control only uses the URL you give it. <br>3. **Patch the CSS** – rename `mapboxgl-` → `maplibregl-` in the bundled CSS (or import the CSS and add a small override). <br>**Caveat** – the Mapbox package is no longer maintained for MapLibre, so you’ll miss bug-fixes and may run into future incompatibilities. |
+
+#### Recommended approach
+**Option A** (MapLibre-specific wrapper + an open geocoder) gives you:
+* Zero token handling.
+* A UI that already matches MapLibre’s class names.
+* A small, well-documented library that follows MapLibre releases.
+
+---
+
+## 4️⃣ Full example – putting it all together
+
+```bash
+# Core libraries
+npm uninstall mapbox-gl
+npm install maplibre-gl @maplibre/maplibre-gl-geocoder terra-draw @terra-draw/maplibre-gl-adapter
+```
+
+```javascript
+// src/map.js
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+
+// ---- MapLibre map -------------------------------------------------
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/liberty', // any non-Mapbox style
+  center: [-122.42, 37.78],
+  zoom: 12,
+});
+
+// ---- Drawing (Terra Draw) -----------------------------------------
+import { MapLibreAdapter } from '@terra-draw/maplibre-gl-adapter';
+import { Draw } from 'terra-draw';
+import 'terra-draw/dist/terra-draw.css';
+
+const draw = new Draw();                     // default options
+map.addControl(new MapLibreAdapter(draw), 'top-left');
+
+// Example: listen for completed polygons
+map.on('draw.create', (e) => {
+  console",PASS,1.00,,All assertions passed,
+implicit — replacing specific Mapbox plugins after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox GL JS to MapLibre. My app uses @mapbox/mapbox-gl-draw for drawing shapes and @mapbox/mapbox-gl-geocoder for the search box. What do I need to do about each of them?
+","Below is a **step-by-step migration checklist** for the two plugins you mentioned.  
+It follows the same order as the main Mapbox->MapLibre migration guide, so you can copy-paste the snippets into your existing code and keep everything working.
+
+---
+
+## 1️⃣ Quick “before → after” snapshot
+
+| Feature | Mapbox code (old) | MapLibre replacement (new) |
+|---------|-------------------|----------------------------|
+| **Drawing** | `import MapboxDraw from '@mapbox/mapbox-gl-draw'`<br>`new MapboxDraw({...})` | **Option A:** Keep `@mapbox/mapbox-gl-draw` but rename its CSS classes (`mapboxgl-` → `maplibregl-`). <br>**Option B (recommended):** Switch to **Terra Draw** (`terra-draw` + `terra-draw-maplibre-gl-adapter`). |
+| **Geocoder** | `import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder'`<br>`new MapboxGeocoder({ accessToken, ... })` | Install **@maplibre/maplibre-gl-geocoder** and point it at an open geocoding service (Nominatim, Photon, MapTiler, …). No access token is needed. |
+
+Both plugins will work after you have completed the **core migration steps** (swap the package, remove the token, point the map at a non-Mapbox style). The sections below walk you through the exact changes.
+
+---
+
+## 2️⃣ Core migration (run this first)
+
+> If you have already swapped `mapbox-gl` → `maplibre-gl` and removed `mapboxgl.accessToken`, you can skip to the plugin-specific sections.
+
+```bash
+# 1️⃣ Replace the core library
+npm uninstall mapbox-gl
+npm install maplibre-gl
+
+# 2️⃣ Install the new plugins (see sections 3 & 4)
+npm install @maplibre/maplibre-gl-geocoder terra-draw terra-draw-maplibre-gl-adapter
+# (or keep the old draw package if you prefer option A)
+```
+
+```js
+// BEFORE (Mapbox)
+import mapboxgl from 'mapbox-gl';
+import 'mapbox-gl/dist/mapbox-gl.css';
+mapboxgl.accessToken = 'YOUR_MAPBOX_TOKEN';
+
+// AFTER (MapLibre)
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+// ❌ No accessToken any more
+```
+
+```js
+// BEFORE – style URL
+const map = new mapboxgl.Map({
+  container: 'map',
+  style: 'mapbox://styles/mapbox/streets-v12',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+
+// AFTER – any non-Mapbox style (OpenFreeMap is a quick test)
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/liberty',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+```
+
+> **Tip:** If you have a custom style that you exported from Mapbox Studio, open it in **Maputnik**, replace every `mapbox://` source URL with the URL of the new tile source you plan to use, and then point `style` at that edited JSON (or host it yourself).
+
+---
+
+## 3️⃣ Migrating **@mapbox/mapbox-gl-draw**
+
+### Option A – Keep the original draw library
+
+`@mapbox/mapbox-gl-draw` works with MapLibre **as long as you rename its CSS classes**. The library itself only talks to the MapLibre API (which is a superset of the Mapbox v1 API), so no code changes are required beyond the class rename.
+
+```js
+// 1️⃣ Import the same package (still @mapbox)
+import MapboxDraw from '@mapbox/mapbox-gl-draw';
+import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
+
+// 2️⃣ Before creating the control, patch the class names
+// (run once, after the CSS has been loaded)
+Object.entries({
+  'mapboxgl-ctrl': 'maplibregl-ctrl',
+  'mapboxgl-ctrl-group': 'maplibregl-ctrl-group',
+  'mapboxgl-ctrl-draw': 'maplibregl-ctrl-draw',
+  'mapboxgl-ctrl-draw-polygon': 'maplibregl-ctrl-draw-polygon',
+  // …add any others you see in the DOM
+}).forEach(([oldCls, newCls]) => {
+  const styleSheet = document.styleSheets[0];
+  // duplicate each rule with the new selector
+  for (let i = 0; i < styleSheet.cssRules.length; i++) {
+    const rule = styleSheet.cssRules[i];
+    if (rule.selectorText && rule.selectorText.includes(oldCls)) {
+      const newSelector = rule.selectorText.replaceAll(oldCls, newCls);
+      styleSheet.insertRule(`${newSelector} { ${rule.style.cssText} }`, styleSheet.cssRules.length);
+    }
+  }
+});
+
+// 3️⃣ Create the draw control exactly as before
+const draw = new MapboxDraw({
+  displayControlsDefault: false,
+  controls: {
+    polygon: true,
+    line_string: true,
+    point: true,
+    trash: true
+  }
+});
+map.addControl(draw);
+```
+
+**What to watch for**
+
+| Symptom | Likely cause |
+|---------|--------------|
+| Toolbar icons are invisible or unclickable | CSS class rename missed – inspect the DOM for `mapboxgl-` prefixes and add them to the patch list. |
+| Keyboard shortcuts (e.g. `Delete`, number keys) don’t work | The same class rename is required for the hidden “active” styles. |
+| `map.addControl(draw)` throws “Control must be an IControl” | You are still importing the **Mapbox** version of `mapbox-gl` somewhere else; make sure all imports point to `maplibre-gl`. |
+
+### Option B – Switch to **Terra Draw** (recommended for long-term maintenance)
+
+Terra Draw is a drawing library that was built to be **map-library agnostic**. It works with MapLibre out of the box and receives active maintenance.
+
+```bash
+npm install terra-draw terra-draw-maplibre-gl-adapter
+```
+
+```js
+// 1️⃣ Import the adapter that ties Terra Draw to MapLibre
+import { MapLibreAdapter } from 'terra-draw-maplibre-gl-adapter';
+import { Draw } from 'terra-draw';
+
+// 2️⃣ Create the adapter and the draw instance
+const mapLibreAdapter = new MapLibreAdapter(map); // `map` is your MapLibre map instance
+const draw = new Draw(mapLibreAdapter, {
+  // Terra Draw options – they map 1:1 to the Mapbox-GL-Draw ones
+  controls: {
+    polygon: true,
+    lineString: true,
+    point: true,
+    trash: true
+  },
+  // optional: custom CSS class prefix (defaults to ""maplibregl-"")
+  classPrefix: 'maplibregl-'
+});
+
+// 3️⃣ Add the UI (Terra Draw ships its own CSS)
+import 'terra-draw/dist/terra-draw.css';
+map.addControl(draw);
+```
+
+**Why you might prefer Terra Draw**
+
+| Reason | Terra Draw |
+|--------|------------|
+| No CSS-class hackwork | ✅ Uses `maplibregl-` prefixes natively |
+| Actively maintained (2024-2025) | ✅ Bug fixes, TypeScript typings |
+| Same API surface (add, delete, getAll, etc.) | ✅ Drop-in for most existing code |
+| Works with MapLibre v6+ (ESM-only) | ✅ No UMD issues |
+
+If you already have a lot of custom draw-related code (e.g. `draw.getAll()`, `draw.deleteAll()`), you can keep those calls unchanged – Terra Draw implements the same methods.
+
+---
+
+## 4️⃣ Migrating **@mapbox/mapbox-gl-geocoder**
+
+Mapbox’s geocoder control expects a **Mapbox access token** and talks to the Mapbox Geocoding API. In MapLibre you must:
+
+1. **Pick an open geocoding service** (Nominatim, Photon, Pelias, MapTiler Geocoding, etc.).
+2. **Swap the plugin** to the MapLibre-compatible fork.
+3. **Remove the token** from the constructor.
+
+### 4.1 Install the MapLibre geocoder
+
+```bash
+npm install @maplibre/maplibre-gl-geocoder
+```
+
+### 4.2 Choose a backend service
+
+| Service | URL pattern (GET) | Notes |
+|---------|-------------------|-------|
+| **Nominatim (OSM)** | `https://nominatim.openstreetmap.org/search?format=geojson&q={query}` | Public instance is rate-limited; for production self-host or use a managed provider. |
+| **Photon** | `https://photon.komoot.io/api/?q={query}` | Fast, good for Europe. |
+| **MapTiler Geocoding** | `https://api.maptiler.com/geocoding/{query}.json?key=YOUR_MAPTILER_KEY` | Free tier, requires API key (not a Mapbox token). |
+| **Pelias** | `https://pelias.example.com/v1/search?text={query}` | Self-hostable, highly configurable. |
+
+Pick one and keep its base URL handy; you’ll pass it to the geocoder via the `url` option.
+
+### 4.3 Basic usage (Nominatim example)
+
+```js
+import MaplibreGeocoder from '@maplibre/maplibre-gl-geocoder';
+import '@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css';
+
+// 1️⃣ Create the geocoder instance – no accessToken needed
+const geocoder = new MaplibreGeocoder({
+  // The service URL must return GeoJSON FeatureCollection
+  // Nominatim returns GeoJSON when `format=geojson` is set
+  url: 'https://nominatim.openstreetmap.org/search?format=geojson',
+  // Optional: limit results, add placeholder, etc.
+  placeholder: 'Search places …',
+  // Nominatim requires a `User-Agent` header; the library adds it automatically in the browser.
+  // If you self-host, you may need to configure CORS on that server.
+});
+
+// 2️⃣ Add it to the map
+map.addControl(geocoder);
+```
+
+### 4.4 Using MapTiler (if you have a MapTiler key)
+
+```js
+const geocoder = new MaplibreGeocoder({
+  url: 'https://api.maptiler.com/geocoding/{query}.json?key=YOUR_MAPTILER_KEY',
+  placeholder: 'Search …',
+  // MapTiler returns GeoJSON already, so no extra parsing needed
+});
+map.addControl(geocoder);
+```
+
+### 4.5 What changed compared to the Mapbox version?
+
+| Mapbox code | MapLibre replacement |
+|-------------|----------------------|
+| `new MapboxGeocoder({ accessToken, mapboxgl: mapboxgl })` | `new MaplibreGeocoder({ url: '<service-url>' })` |
+| `geocoder.on('result', e => …)` | Same event name (`result`) – **no code change** |
+| `geocoder.addTo('#search')` | `map.addControl(geocoder)` (or keep `addTo` – the fork still supports it) |
+",PASS,1.00,,All assertions passed,
+implicit — replacing specific Mapbox plugins after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox GL JS to MapLibre. My app uses @mapbox/mapbox-gl-draw for drawing shapes and @mapbox/mapbox-gl-geocoder for the search box. What do I need to do about each of them?
+","Below is a **step-by-step migration checklist** for the two plugins you mentioned.  
+It follows the same order as the main Mapbox->MapLibre migration guide, so you can copy-paste the snippets into your existing code and keep everything working.
+
+---
+
+## 1️⃣ Quick “before → after” snapshot
+
+| Feature | Mapbox code (old) | MapLibre replacement (new) |
+|---------|-------------------|----------------------------|
+| **Drawing** | `import MapboxDraw from '@mapbox/mapbox-gl-draw'`<br>`new MapboxDraw({...})` | **Option A:** Keep `@mapbox/mapbox-gl-draw` but rename its CSS classes (`mapboxgl-` → `maplibregl-`). <br>**Option B (recommended):** Switch to **Terra Draw** (`terra-draw` + `terra-draw-maplibre-gl-adapter`). |
+| **Geocoder** | `import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder'`<br>`new MapboxGeocoder({ accessToken, ... })` | Install **@maplibre/maplibre-gl-geocoder** and point it at an open geocoding service (Nominatim, Photon, MapTiler, …). No access token is needed. |
+
+Both plugins will work after you have completed the **core migration steps** (swap the package, remove the token, point the map at a non-Mapbox style). The sections below walk you through the exact changes.
+
+---
+
+## 2️⃣ Core migration (run this first)
+
+> If you have already swapped `mapbox-gl` → `maplibre-gl` and removed `mapboxgl.accessToken`, you can skip to the plugin-specific sections.
+
+```bash
+# 1️⃣ Replace the core library
+npm uninstall mapbox-gl
+npm install maplibre-gl
+
+# 2️⃣ Install the new plugins (see sections 3 & 4)
+npm install @maplibre/maplibre-gl-geocoder terra-draw terra-draw-maplibre-gl-adapter
+# (or keep the old draw package if you prefer option A)
+```
+
+```js
+// BEFORE (Mapbox)
+import mapboxgl from 'mapbox-gl';
+import 'mapbox-gl/dist/mapbox-gl.css';
+mapboxgl.accessToken = 'YOUR_MAPBOX_TOKEN';
+
+// AFTER (MapLibre)
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+// ❌ No accessToken any more
+```
+
+```js
+// BEFORE – style URL
+const map = new mapboxgl.Map({
+  container: 'map',
+  style: 'mapbox://styles/mapbox/streets-v12',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+
+// AFTER – any non-Mapbox style (OpenFreeMap is a quick test)
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/liberty',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+```
+
+> **Tip:** If you have a custom style that you exported from Mapbox Studio, open it in **Maputnik**, replace every `mapbox://` source URL with the URL of the new tile source you plan to use, and then point `style` at that edited JSON (or host it yourself).
+
+---
+
+## 3️⃣ Migrating **@mapbox/mapbox-gl-draw**
+
+### Option A – Keep the original draw library
+
+`@mapbox/mapbox-gl-draw` works with MapLibre **as long as you rename its CSS classes**. The library itself only talks to the MapLibre API (which is a superset of the Mapbox v1 API), so no code changes are required beyond the class rename.
+
+```js
+// 1️⃣ Import the same package (still @mapbox)
+import MapboxDraw from '@mapbox/mapbox-gl-draw';
+import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
+
+// 2️⃣ Before creating the control, patch the class names
+// (run once, after the CSS has been loaded)
+Object.entries({
+  'mapboxgl-ctrl': 'maplibregl-ctrl',
+  'mapboxgl-ctrl-group': 'maplibregl-ctrl-group',
+  'mapboxgl-ctrl-draw': 'maplibregl-ctrl-draw',
+  'mapboxgl-ctrl-draw-polygon': 'maplibregl-ctrl-draw-polygon',
+  // …add any others you see in the DOM
+}).forEach(([oldCls, newCls]) => {
+  const styleSheet = document.styleSheets[0];
+  // duplicate each rule with the new selector
+  for (let i = 0; i < styleSheet.cssRules.length; i++) {
+    const rule = styleSheet.cssRules[i];
+    if (rule.selectorText && rule.selectorText.includes(oldCls)) {
+      const newSelector = rule.selectorText.replaceAll(oldCls, newCls);
+      styleSheet.insertRule(`${newSelector} { ${rule.style.cssText} }`, styleSheet.cssRules.length);
+    }
+  }
+});
+
+// 3️⃣ Create the draw control exactly as before
+const draw = new MapboxDraw({
+  displayControlsDefault: false,
+  controls: {
+    polygon: true,
+    line_string: true,
+    point: true,
+    trash: true
+  }
+});
+map.addControl(draw);
+```
+
+**What to watch for**
+
+| Symptom | Likely cause |
+|---------|--------------|
+| Toolbar icons are invisible or unclickable | CSS class rename missed – inspect the DOM for `mapboxgl-` prefixes and add them to the patch list. |
+| Keyboard shortcuts (e.g. `Delete`, number keys) don’t work | The same class rename is required for the hidden “active” styles. |
+| `map.addControl(draw)` throws “Control must be an IControl” | You are still importing the **Mapbox** version of `mapbox-gl` somewhere else; make sure all imports point to `maplibre-gl`. |
+
+### Option B – Switch to **Terra Draw** (recommended for long-term maintenance)
+
+Terra Draw is a drawing library that was built to be **map-library agnostic**. It works with MapLibre out of the box and receives active maintenance.
+
+```bash
+npm install terra-draw terra-draw-maplibre-gl-adapter
+```
+
+```js
+// 1️⃣ Import the adapter that ties Terra Draw to MapLibre
+import { MapLibreAdapter } from 'terra-draw-maplibre-gl-adapter';
+import { Draw } from 'terra-draw';
+
+// 2️⃣ Create the adapter and the draw instance
+const mapLibreAdapter = new MapLibreAdapter(map); // `map` is your MapLibre map instance
+const draw = new Draw(mapLibreAdapter, {
+  // Terra Draw options – they map 1:1 to the Mapbox-GL-Draw ones
+  controls: {
+    polygon: true,
+    lineString: true,
+    point: true,
+    trash: true
+  },
+  // optional: custom CSS class prefix (defaults to ""maplibregl-"")
+  classPrefix: 'maplibregl-'
+});
+
+// 3️⃣ Add the UI (Terra Draw ships its own CSS)
+import 'terra-draw/dist/terra-draw.css';
+map.addControl(draw);
+```
+
+**Why you might prefer Terra Draw**
+
+| Reason | Terra Draw |
+|--------|------------|
+| No CSS-class hackwork | ✅ Uses `maplibregl-` prefixes natively |
+| Actively maintained (2024-2025) | ✅ Bug fixes, TypeScript typings |
+| Same API surface (add, delete, getAll, etc.) | ✅ Drop-in for most existing code |
+| Works with MapLibre v6+ (ESM-only) | ✅ No UMD issues |
+
+If you already have a lot of custom draw-related code (e.g. `draw.getAll()`, `draw.deleteAll()`), you can keep those calls unchanged – Terra Draw implements the same methods.
+
+---
+
+## 4️⃣ Migrating **@mapbox/mapbox-gl-geocoder**
+
+Mapbox’s geocoder control expects a **Mapbox access token** and talks to the Mapbox Geocoding API. In MapLibre you must:
+
+1. **Pick an open geocoding service** (Nominatim, Photon, Pelias, MapTiler Geocoding, etc.).
+2. **Swap the plugin** to the MapLibre-compatible fork.
+3. **Remove the token** from the constructor.
+
+### 4.1 Install the MapLibre geocoder
+
+```bash
+npm install @maplibre/maplibre-gl-geocoder
+```
+
+### 4.2 Choose a backend service
+
+| Service | URL pattern (GET) | Notes |
+|---------|-------------------|-------|
+| **Nominatim (OSM)** | `https://nominatim.openstreetmap.org/search?format=geojson&q={query}` | Public instance is rate-limited; for production self-host or use a managed provider. |
+| **Photon** | `https://photon.komoot.io/api/?q={query}` | Fast, good for Europe. |
+| **MapTiler Geocoding** | `https://api.maptiler.com/geocoding/{query}.json?key=YOUR_MAPTILER_KEY` | Free tier, requires API key (not a Mapbox token). |
+| **Pelias** | `https://pelias.example.com/v1/search?text={query}` | Self-hostable, highly configurable. |
+
+Pick one and keep its base URL handy; you’ll pass it to the geocoder via the `url` option.
+
+### 4.3 Basic usage (Nominatim example)
+
+```js
+import MaplibreGeocoder from '@maplibre/maplibre-gl-geocoder';
+import '@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css';
+
+// 1️⃣ Create the geocoder instance – no accessToken needed
+const geocoder = new MaplibreGeocoder({
+  // The service URL must return GeoJSON FeatureCollection
+  // Nominatim returns GeoJSON when `format=geojson` is set
+  url: 'https://nominatim.openstreetmap.org/search?format=geojson',
+  // Optional: limit results, add placeholder, etc.
+  placeholder: 'Search places …',
+  // Nominatim requires a `User-Agent` header; the library adds it automatically in the browser.
+  // If you self-host, you may need to configure CORS on that server.
+});
+
+// 2️⃣ Add it to the map
+map.addControl(geocoder);
+```
+
+### 4.4 Using MapTiler (if you have a MapTiler key)
+
+```js
+const geocoder = new MaplibreGeocoder({
+  url: 'https://api.maptiler.com/geocoding/{query}.json?key=YOUR_MAPTILER_KEY',
+  placeholder: 'Search …',
+  // MapTiler returns GeoJSON already, so no extra parsing needed
+});
+map.addControl(geocoder);
+```
+
+### 4.5 What changed compared to the Mapbox version?
+
+| Mapbox code | MapLibre replacement |
+|-------------|----------------------|
+| `new MapboxGeocoder({ accessToken, mapboxgl: mapboxgl })` | `new MaplibreGeocoder({ url: '<service-url>' })` |
+| `geocoder.on('result', e => …)` | Same event name (`result`) – **no code change** |
+| `geocoder.addTo('#search')` | `map.addControl(geocoder)` (or keep `addTo` – the fork still supports it) |
+",PASS,1.00,,All assertions passed,
+implicit — replacing specific Mapbox plugins after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox GL JS to MapLibre. My app uses @mapbox/mapbox-gl-draw for drawing shapes and @mapbox/mapbox-gl-geocoder for the search box. What do I need to do about each of them?
+","Below is a **step-by-step migration checklist** for the two plugins you mentioned.  
+It follows the “Mapbox → MapLibre” guide, so you’ll see where you only need a tiny rename, where you have to swap a package, and where you must change the underlying service (the geocoder).
+
+---
+
+## 1️⃣ Quick “before → after” summary
+
+| Feature | Mapbox package / class | MapLibre equivalent | What you must change |
+|---------|------------------------|---------------------|----------------------|
+| **Draw** | `@mapbox/mapbox-gl-draw` (class `MapboxDraw`) | **Option A:** keep the same package but rename CSS classes (`mapboxgl-` → `maplibregl-`). <br>**Option B:** switch to **Terra Draw** (`terra-draw` + `terra-draw-maplibre-gl-adapter`). | Install the new package (or patch the old one), update import, and adjust CSS class names if you keep the old package. |
+| **Geocoder** | `@mapbox/mapbox-gl-geocoder` (class `MapboxGeocoder`) | `@maplibre/maplibre-gl-geocoder` (class `MapLibreGeocoder`) | Install the MapLibre fork, import it, and point it at a non-Mapbox geocoding service (e.g., Nominatim, Photon, MapTiler Geocoding). Remove any Mapbox access-token usage. |
+
+---
+
+## 2️⃣ Install the new packages
+
+```bash
+# 1️⃣ Draw – either keep the old package (patch CSS) or switch to Terra Draw
+#    Keep old (quick-fix):
+npm install @mapbox/mapbox-gl-draw   # already in your project, no change needed
+
+#    Switch to Terra Draw (recommended for long-term maintenance):
+npm install terra-draw terra-draw-maplibre-gl-adapter
+
+# 2️⃣ Geocoder – use the MapLibre-maintained fork
+npm install @maplibre/maplibre-gl-geocoder
+```
+
+> **Tip:** If you are already using a bundler (Webpack, Vite, etc.) you do **not** need to change any loader configuration – the packages ship as standard ES modules.
+
+---
+
+## 3️⃣ Update imports & CSS
+
+### 3.1 Draw
+
+#### Option A – Keep `@mapbox/mapbox-gl-draw`
+
+```js
+// Before (Mapbox)
+import MapboxDraw from '@mapbox/mapbox-gl-draw';
+import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
+```
+
+```js
+// After (MapLibre) – same import, but we must rename the CSS class prefix
+import MapboxDraw from '@mapbox/mapbox-gl-draw';
+import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
+
+// Patch the class names *once* before you create the control:
+MapboxDraw.prototype._setupUI = (function (orig) {
+  return function () {
+    const ctrl = orig.apply(this, arguments);
+    // Replace every occurrence of the old prefix in the control’s DOM
+    ctrl._container.querySelectorAll('[class*=""mapboxgl-""]').forEach(el => {
+      el.className = el.className.replace(/mapboxgl-/g, 'maplibregl-');
+    });
+    return ctrl;
+  };
+})(MapboxDraw.prototype._setupUI);
+```
+
+*Why?* The control’s toolbar uses the CSS prefix `mapboxgl-`. MapLibre’s default stylesheet expects `maplibregl-`. The tiny monkey-patch above swaps the class names after the control builds its DOM, so the toolbar looks and works exactly as before.
+
+#### Option B – Switch to Terra Draw (recommended)
+
+```js
+// After (MapLibre)
+import { DrawControl } from 'terra-draw';
+import { MapLibreAdapter } from 'terra-draw-maplibre-gl-adapter';
+import 'terra-draw/dist/terra-draw.css';
+
+// Create the adapter once (it knows how to talk to MapLibre)
+const mapLibreAdapter = new MapLibreAdapter();
+
+// Then create the draw control
+const draw = new DrawControl({
+  adapter: mapLibreAdapter,
+  // any Draw options you used before (e.g., displayControlsDefault, controls, etc.)
+});
+map.addControl(draw);
+```
+
+**Benefits of Terra Draw**
+
+* Works out-of-the-box with MapLibre (no CSS-class hack).  
+* Actively maintained for MapLibre v6+.  
+* Same API surface for most common actions (`draw.changeMode`, `draw.deleteAll`, `draw.getAll`, etc.).  
+
+If you have custom CSS that targets `.mapboxgl-ctrl-draw*`, rename those selectors to `.maplibregl-ctrl-draw*` (or the Terra Draw equivalents) after you switch.
+
+---
+
+### 3.2 Geocoder
+
+```js
+// Before (Mapbox)
+import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder';
+import '@mapbox/mapbox-gl-geocoder/dist/mapbox-gl-geocoder.css';
+```
+
+```js
+// After (MapLibre)
+import MapLibreGeocoder from '@maplibre/maplibre-gl-geocoder';
+import '@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css';
+```
+
+> **Important:** The MapLibre geocoder **does not ship with a Mapbox token**. You must supply a different geocoding endpoint (see §4).
+
+---
+
+## 4️⃣ Wire the plugins to a **non-Mapbox** service
+
+### 4.1 Geocoder endpoint
+
+The MapLibre geocoder is just a UI wrapper; you decide which HTTP service it talks to. Below are three common free/open options.
+
+| Service | URL pattern (GET) | Attribution requirement | Production-ready notes |
+|---------|-------------------|------------------------|------------------------|
+| **Nominatim (OSM)** | `https://nominatim.openstreetmap.org/search?format=json&q={query}` | “© OpenStreetMap contributors” | Public instance is rate-limited; self-host or use a managed provider for production. |
+| **Photon (Komoot)** | `https://photon.komoot.io/api/?q={query}` | “© OpenStreetMap contributors” | Public demo is fine for dev; self-host for heavy traffic. |
+| **MapTiler Geocoding** | `https://api.maptiler.com/geocoding/{query}.json?key={YOUR_KEY}` | MapTiler attribution | Commercial SaaS, free tier up to 100 k requests/mo. |
+
+#### Example: Nominatim
+
+```js
+const geocoder = new MapLibreGeocoder({
+  // The `placeholder` and other UI options are the same as MapboxGeocoder
+  placeholder: 'Search places…',
+  // Tell the control which endpoint to call
+  // (the library will append `?q=` automatically)
+  url: 'https://nominatim.openstreetmap.org/search?format=json',
+  // Optional: limit results, bias, etc.
+  // See the library docs for all options.
+  // No access token needed.
+});
+
+map.addControl(geocoder);
+```
+
+#### Example: MapTiler (requires a key)
+
+```js
+const geocoder = new MapLibreGeocoder({
+  placeholder: 'Search…',
+  url: 'https://api.maptiler.com/geocoding/{query}.json',
+  // Insert your key via the `params` option
+  params: {
+    key: 'YOUR_MAPTILER_KEY'
+  }
+});
+map.addControl(geocoder);
+```
+
+> **Remember:** Remove any `mapboxgl.accessToken = 'pk.xxx'` line from your code. MapLibre does not use a token for the map itself, and the geocoder will fail if you still pass a `accessToken` option.
+
+### 4.2 Draw – no external service needed
+
+`@mapbox/mapbox-gl-draw` (or Terra Draw) works entirely client-side, so there is **nothing else to change** beyond the import/CSS adjustments shown above.
+
+---
+
+## 5️⃣ Full minimal example (MapLibre v6)
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>MapLibre + Draw + Geocoder</title>
+  <link href=""https://unpkg.com/maplibre-gl@^6.0.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <link href=""https://unpkg.com/@maplibre/maplibre-gl-geocoder@^1.5.0/dist/maplibre-gl-geocoder.css"" rel=""stylesheet"" />
+  <link href=""https://unpkg.com/terra-draw@^1.0.0/dist/terra-draw.css"" rel=""stylesheet"" />
+  <style>
+    #map { position:absolute; top:0; bottom:0; width:100%; }
+  </style>
+</head>
+<body>
+<div id=""map""></div>
+
+<script type=""module"">
+  import * as maplibregl from 'https://unpkg.com/maplibre-gl@^6.0.0/dist/maplibre-gl.mjs';
+  import MapLibreGeocoder from 'https://unpkg.com/@maplibre/maplibre-gl-geocoder@^1.5.0/dist/maplibre-gl-geocoder.mjs';
+  import { DrawControl } from 'https://unpkg.com/terra-draw@^1.0.0/dist/terra-draw.mjs';
+  import { MapLibreAdapter } from 'https://unpkg.com/terra-draw-maplibre-gl-adapter@^1.0.0/dist/terra-draw-maplibre-gl-adapter.mjs';
+
+  // 1️⃣ Initialise the map (no access token!)
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://tiles.openfreemap.org/styles/liberty', // any non-Mapbox style
+    center: [-122.42, 37.78],
+    zoom: 12
+  });
+
+  // 2️⃣ Add the geocoder (Nominatim example)
+  const geocoder = new MapLibreGeocoder({
+    placeholder: 'Search OSM…',
+    url: 'https://nominatim.openstreetmap.org/search?format=json',
+    // optional: limit results, bias, etc.
+  });
+  map.addControl(geocoder);
+
+  // 3️⃣ Add the draw control (Terra Draw)
+  const draw = new DrawControl({
+    adapter: new MapLibreAdapter(),
+    // any draw options you used before
+    displayControlsDefault: false,
+    controls: {
+      polygon: true,
+      line_string: true,
+      point: true,
+      trash: true
+    }
+  });
+  map.addControl(draw);
+
+  // 4️⃣ Example: log drawn features on change
+  map.on('draw.create', e => console.log('created', e.features));
+  map.on('draw.update', e => console.log('updated', e.features));
+  map.on('draw.delete', e => console.log('deleted', e.features));
+</script>
+</body>
+</html>
+```
+
+*If you prefer to keep the original `@mapbox/mapbox-gl-draw` package, replace the `DrawControl` import with the old one and add the CSS-class monkey-patch shown in §3.1.*
+
+---
+
+## 6️⃣ Troubleshooting checklist
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| **Toolbar icons are missing / unstyled** | CSS class prefix still `mapboxgl-` | Rename the classes (`mapboxgl-` → `maplibregl-`) – either via the monkey-patch (Option A) or by using Terra Draw (Option B). |
+| **",PASS,1.00,,All assertions passed,
+implicit — replacing specific Mapbox plugins after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox GL JS to MapLibre. My app uses @mapbox/mapbox-gl-draw for drawing shapes and @mapbox/mapbox-gl-geocoder for the search box. What do I need to do about each of them?
+","Below is a concise “migration checklist” for the two plugins you mentioned, plus the extra steps you’ll need to take after you have swapped the core Mapbox GL JS library for MapLibre GL JS.
+
+---
+
+## 1️⃣ General “pre-flight” – the core MapLibre swap
+
+| What you already did | What you still need to do before touching the plugins |
+|----------------------|-------------------------------------------------------|
+| `npm uninstall mapbox-gl` → `npm install maplibre-gl` | Remove **any** `mapboxgl.accessToken = '…'` line. |
+| Change imports (`import mapboxgl from 'mapbox-gl'`) to `import * as maplibregl from 'maplibre-gl'` (or `import {Map} from 'maplibre-gl'`). | Change every `mapboxgl.` reference in your code to `maplibregl.` – this includes the plugin constructors (`new mapboxgl.Draw()` → `new maplibregl.Draw()` **if you keep the same package**). |
+| Switch the style URL from `mapbox://…` to a non-Mapbox style (e.g. OpenFreeMap, a self-hosted style, or a PMTiles style). | Verify the map loads **before** you add the controls. If the map is blank you’ll see the same errors from the plugins later. |
+
+> **Tip:** Keep a small “sandbox” page that only creates the map (no plugins). Once that works, add the plugins one-by-one.
+
+---
+
+## 2️⃣ `@mapbox/mapbox-gl-draw`
+
+### 2.1 What works out-of-the-box?
+
+* The **core drawing API** (`new Draw({})`, `draw.add()`, `draw.deleteAll()`, `draw.getAll()`, …) is **still compatible** because MapLibre forked from Mapbox GL JS v1.13.  
+* If you **don’t touch any CSS** and you are happy with the default Mapbox-styled toolbar, you can keep the package **as-is** – just change the namespace:
+
+```js
+import * as maplibregl from 'maplibre-gl';
+import MapboxDraw from '@mapbox/mapbox-gl-draw';
+import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
+
+const map = new maplibregl.Map({ … });
+
+const draw = new MapboxDraw({
+  // any options you already use
+});
+map.addControl(draw);
+```
+
+### 2.2 What *usually* breaks
+
+| Symptom | Why it happens | Fix |
+|---------|----------------|-----|
+| Toolbar icons are missing or look like plain text | The CSS class prefix changed (`mapboxgl-` → `maplibregl-`). The bundled draw CSS still uses the old prefixes. | **Option A – patch the CSS** (quickest): after the CSS loads, run a one-time replace: <br>`document.querySelectorAll('style, link[rel=stylesheet]').forEach(s => s.textContent = s.textContent.replace(/mapboxgl-/g, 'maplibregl-'));` <br>or edit the CSS file manually (search-replace `mapboxgl-` → `maplibregl-`). |
+| Clicks on the toolbar do nothing / shortcuts (Delete, number keys) don’t work | The draw control registers event listeners on elements that have the old class names, so the listeners never fire. | **Option B – use the MapLibre-specific fork**: <br>`npm install terra-draw terra-draw-maplibre-gl-adapter` <br>```js\nimport { TerraDrawMapLibreGLAdapter } from 'terra-draw-maplibre-gl-adapter';\nimport { TerraDraw } from 'terra-draw';\n\nconst draw = new TerraDraw({\n  adapter: new TerraDrawMapLibreGLAdapter({ map: map })\n});\nmap.addControl(draw);\n``` <br>This library ships with the correct `maplibregl-` class names and works with the same API surface (add, delete, getAll, etc.). |
+| You need a **different UI** (e.g. custom buttons) | The original draw UI is tightly coupled to the Mapbox CSS. | Build your own UI and call the draw methods directly (`draw.changeMode('draw_polygon')`, `draw.deleteAll()`, …). The underlying draw engine works unchanged. |
+
+### 2.3 Recommended path
+
+| Situation | Recommended approach |
+|-----------|----------------------|
+| **You only need basic drawing** and don’t mind a tiny CSS tweak | Keep `@mapbox/mapbox-gl-draw`; replace the CSS class prefix (Option A). |
+| **You want a future-proof, MapLibre-native solution** (no extra CSS hacks) | Switch to **Terra Draw** (Option B). It’s actively maintained, works with MapLibre GL JS v6, and has the same high-level API. |
+| **You already have a custom toolbar** | Either keep the original package (just change the namespace) or migrate to Terra Draw – both expose the same programmatic methods. |
+
+---
+
+## 3️⃣ `@mapbox/mapbox-gl-geocoder`
+
+### 3.1 What changes are required
+
+| Mapbox-specific thing | MapLibre replacement |
+|-----------------------|----------------------|
+| **Mapbox access token** (`geocoder = new MapboxGeocoder({ accessToken: … })`) | **Remove** the token. The MapLibre fork does **not** ship a geocoder; you need a separate UI component that talks to an open geocoding service. |
+| **`@mapbox/mapbox-gl-geocoder` package** | Use the **MapLibre-compatible fork**: `@maplibre/maplibre-gl-geocoder`. |
+| **Default endpoint** (`https://api.mapbox.com/geocoding/v5/...`) | Point the geocoder at an open service (Nominatim, Photon, Pelias, MapTiler Geocoding, etc.). |
+
+### 3.2 Step-by-step migration
+
+1. **Install the MapLibre fork**
+
+   ```bash
+   npm uninstall @mapbox/mapbox-gl-geocoder
+   npm install @maplibre/maplibre-gl-geocoder
+   ```
+
+2. **Import it (ESM style)**
+
+   ```js
+   import MapLibreGeocoder from '@maplibre/maplibre-gl-geocoder';
+   import '@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css';
+   ```
+
+3. **Pick a geocoding service**  
+   *For a quick test you can use the public Nominatim instance, but remember it is **rate-limited** and **not for production**.*
+
+   ```js
+   const geocoder = new MapLibreGeocoder({
+     // No accessToken needed
+     placeholder: 'Search places …',
+     // Example using Nominatim (you can also use MapTiler, Photon, etc.)
+     // The fork expects a `url` that returns the Mapbox-style response.
+     // Nominatim’s JSON shape is different, so we need a small adapter:
+     forwardGeocode: async (query) => {
+       const response = await fetch(`https://nominatim.openstreetmap.org/search?format=geojson&q=${encodeURIComponent(query)}`);
+       const data = await response.json();
+       // Convert GeoJSON features to the format the geocoder UI expects:
+       return {
+         features: data.features.map(f => ({
+           type: 'Feature',
+           geometry: f.geometry,
+           properties: {
+             // `text` is what appears in the dropdown
+             text: f.properties.display_name,
+             // `place_name` is optional but nice to have
+             place_name: f.properties.display_name,
+           },
+           // `center` is required for the map to jump to the result
+           center: f.geometry.coordinates,
+         }))
+       };
+     },
+     // Optional reverseGeocode (if you need it)
+     reverseGeocode: async (result) => {
+       // implement if you need reverse lookup; otherwise omit
+       return { features: [] };
+     },
+   });
+   ```
+
+   > **Why the adapter?** The MapLibre geocoder UI expects the same response shape as Mapbox’s API (`features[].place_name`, `center`, etc.). Most open services return raw GeoJSON, so you wrap the fetch in a tiny transformer as shown above.
+
+4. **Add the control to the map**
+
+   ```js
+   map.addControl(geocoder);
+   ```
+
+5. **If you prefer a ready-made service that already returns Mapbox-compatible JSON**, consider:
+   * **MapTiler Geocoding** – free tier, requires an API key (but not a Mapbox token). Use the same `MapLibreGeocoder` constructor and just set `accessToken: '<your-maptiler-key>'` (the fork forwards the key to the MapTiler endpoint).
+   * **Pelias** – self-hosted or via a provider; its response format matches Mapbox’s, so you can skip the `forwardGeocode` adapter.
+
+### 3.3 CSS / UI notes
+
+* The fork ships its own CSS (`maplibre-gl-geocoder.css`). It already uses the `maplibregl-` prefix, so you **don’t need any class-name changes**.
+* If you had custom styling that targeted `.mapboxgl-ctrl-geocoder`, rename those selectors to `.maplibregl-ctrl-geocoder`.
+
+### 3.4 Quick “fallback” (keep the old package)
+
+If you *must* keep `@mapbox/mapbox-gl-geocoder` for a short-term proof-of-concept, you can:
+
+```js
+import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder';
+import '@mapbox/mapbox-gl-geocoder/dist/mapbox-gl-geocoder.css';
+
+const geocoder = new MapboxGeocoder({
+  // Omit accessToken – the library will still try to call Mapbox and fail.
+  // Instead, override the endpoint:
+  url: 'https://nominatim.openstreetmap.org/search',
+  // Provide a custom `geocode` function that maps Nominatim → Mapbox format
+  // (same idea as the adapter above).
+});
+map.addControl(geocoder);
+```
+
+But **this is not recommended** because the package still bundles Mapbox-specific CSS (`mapboxgl-…`) and will emit warnings about missing tokens.
+
+---
+
+## 4️⃣ Summary Checklist
+
+| ✅ | Action | Where it belongs |
+|----|--------|------------------|
+| **Core swap** | Remove `mapboxgl.accessToken`; change imports; use a non-Mapbox style URL. | `app.js` (map init) |
+| **Draw** | **Option A** – keep `@mapbox/mapbox-gl-draw`, replace CSS class prefix (`mapboxgl-` → `maplibregl-`). <br>**Option B** – replace with Terra Draw (`terra-draw` + `terra-draw-maplibre-gl-adapter`). | `draw.js` or wherever you instantiate the control |
+| **Geocoder** | Install `@maplibre/maplibre-gl-geocoder`. <br>Pick a geocoding backend (Nominatim, MapTiler, Pelias, etc.). <br>Provide a `forwardGeocode` adapter if the service does not already return Mapbox-style JSON. | `geocoder.js` |
+| **CSS updates** | Update any custom styles that reference `mapboxgl-` prefixes (toolbar, geocoder, navigation control). | Your stylesheet(s) |
+| **Test** | 1. Map loads with the new style. <br>2. Draw toolbar appears and you can draw, edit, delete. <br>3. Search box returns results and the map jumps to the selected location. | Manual QA / automated UI tests |
+| **Production** | Switch from the public Nominatim demo to a self-hosted or paid ge",PASS,1.00,,All assertions passed,
+implicit — replacing specific Mapbox plugins after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox GL JS to MapLibre. My app uses @mapbox/mapbox-gl-draw for drawing shapes and @mapbox/mapbox-gl-geocoder for the search box. What do I need to do about each of them?
+","Below is a **step-by-step checklist** for the two plugins you mentioned.  
+It shows the **minimum changes** that will get them working with MapLibre GL JS, plus **alternatives** that are “native” to MapLibre and often a smoother long-term choice.
+
+---
+
+## 1️⃣ @mapbox/mapbox-gl-draw  →  drawing shapes
+
+| What you have | What you need to change | Why it works (or why you might want to switch) |
+|---------------|------------------------|------------------------------------------------|
+| `import MapboxDraw from '@mapbox/mapbox-gl-draw'`  | **Option A – keep the same package**  <br>```js<br>import MapboxDraw from '@mapbox/mapbox-gl-draw';<br>```<br>After you have swapped the Mapbox namespace to `maplibregl`, you must **rename the CSS class prefixes** that the control injects (the control’s HTML still uses `mapboxgl-…`).  <br>```js<br>// after creating the map<br>const draw = new MapboxDraw({ /* your options */ });<br>map.addControl(draw);<br>// patch the class names once (run before the control is added)<br>Object.keys(draw._ui._container.classList).forEach(cls => {<br>  if (cls.startsWith('mapboxgl-')) {<br>    draw._ui._container.classList.replace(cls, cls.replace('mapboxgl-', 'maplibregl-'));<br>  }<br>});<br>```<br>or, more simply, **override the CSS** in your stylesheet: <br>```css<br>.mapboxgl-ctrl-draw { /* same rules as before */ }<br>.maplibregl-ctrl-draw { /* duplicate the rules */ }<br>``` | The draw library only talks to the map through the public `Map` API (`addSource`, `addLayer`, `on`, `off`, …). Those APIs are identical in MapLibre, so the JavaScript works unchanged. The only thing that breaks is the **CSS class prefix** (`mapboxgl-…`) that the control’s default stylesheet uses. Renaming the classes (or adding duplicate rules) restores the styling and the click-area handling. |
+| | **Option B – switch to a MapLibre-native draw library**  <br>**Terra Draw** (the official “draw” library that works with MapLibre, Mapbox GL, and other GL-based maps).  <br>```bash<br>npm install terra-draw terra-draw-maplibre-gl-adapter\n```<br>```js<br>import { TerraDrawMapLibreGLAdapter } from 'terra-draw-maplibre-gl-adapter';<br>import { TerraDrawCircleMode, TerraDrawPolygonMode, TerraDrawRectangleMode } from 'terra-draw'; // pick the modes you need<br>const draw = new TerraDraw({<br>  adapter: new TerraDrawMapLibreGLAdapter({ map: map }),<br>  modes: [new TerraDrawPolygonMode(), new TerraDrawCircleMode(), new TerraDrawRectangleMode()],<br>});<br>draw.start(); // adds UI and event listeners<br>``` | Terra Draw ships its own UI (toolbar icons, CSS) that already uses the `maplibregl-` prefix, so you **don’t need any class-renaming hacks**. It also supports more modern interaction patterns (e.g., snapping, multi-mode toggling) and is actively maintained for MapLibre. If you are happy with the look & feel of Mapbox-GL-Draw, you can keep it, but Terra Draw is the “future-proof” choice. |
+
+### Quick-start for Option A (keep the same package)
+
+1. **Install the same version you already use** (no change to `package.json`).  
+2. **Patch the CSS** – either:
+   * Add a small CSS file that duplicates the Mapbox rules with the new prefix, **or**
+   * Run the tiny JavaScript snippet above once after the map is created (it rewrites the class names on the control’s container).
+3. **Test** – open the map, click the draw toolbar, draw a polygon, and verify that the drawn feature appears in the map’s `draw.getAll()` output.
+
+> **Common gotchas**  
+> * If you see the toolbar but clicks do nothing, the class-prefix is still wrong – open DevTools, inspect the toolbar button, and make sure the class is `maplibregl-ctrl-draw` (or that you have a duplicate rule for `mapboxgl-ctrl-draw`).  
+> * The default CSS also sets `pointer-events: none` on the map container while a draw interaction is active; that rule is scoped to `.mapboxgl-…`. Duplicate it for the `maplibregl-` selector.
+
+### Quick-start for Option B (Terra Draw)
+
+```bash
+npm install terra-draw terra-draw-maplibre-gl-adapter
+```
+
+```js
+import { TerraDrawMapLibreGLAdapter } from 'terra-draw-maplibre-gl-adapter';
+import { TerraDrawPolygonMode, TerraDrawRectangleMode } from 'terra-draw';
+
+const draw = new TerraDraw({
+  adapter: new TerraDrawMapLibreGLAdapter({ map }), // map is your maplibregl.Map instance
+  modes: [new TerraDrawPolygonMode(), new TerraDrawRectangleMode()],
+});
+
+draw.start(); // adds the toolbar UI
+```
+
+*No CSS changes are required* – the toolbar uses the `maplibregl-` prefix out of the box.
+
+---
+
+## 2️⃣ @mapbox/mapbox-gl-geocoder  →  search box
+
+| What you have | What you need to change | Why it works (or why you might want to switch) |
+|---------------|------------------------|------------------------------------------------|
+| `import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder'`  | **Option A – keep the same package**  <br>```js<br>import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder';<br>```<br>After the Mapbox → MapLibre namespace swap, you must **replace the CSS class prefix** (`mapboxgl-`) in the bundled stylesheet (or add duplicate rules).  <br>```css<br>.mapboxgl-ctrl-geocoder { /* copy the original rules */ }<br>.maplibregl-ctrl-geocoder { /* same rules */ }<br>```<br>Then instantiate the control **with a non-Mapbox geocoding endpoint** (e.g., Nominatim, Photon, or MapTiler Geocoding) and **omit the `accessToken`** option.  <br>```js<br>const geocoder = new MapboxGeocoder({<br>  placeholder: 'Search…',<br>  // any open geocoder endpoint that follows the Mapbox-compatible JSON shape\n>  // Example using Nominatim via a tiny proxy that returns Mapbox-style results\n>  // (you can also use @maplibre/maplibre-gl-geocoder, see Option B)\n>  url: 'https://nominatim.openstreetmap.org/search?format=geojson&addressdetails=1',\n>  // you may need to transform the response – see note below\n>});\n>map.addControl(geocoder);\n>``` | The control’s UI is just HTML/CSS; the only Mapbox-specific thing is the **access token** and the **default Mapbox Geocoding endpoint**. By pointing it at an open service (or a proxy that mimics the Mapbox response shape) and removing the token, the control works unchanged. You still need to rename the CSS prefix so the toolbar appears correctly. |
+| | **Option B – use the MapLibre-maintained fork**  <br>**@maplibre/maplibre-gl-geocoder** (a drop-in replacement that already uses the `maplibregl-` prefix).  <br>```bash<br>npm install @maplibre/maplibre-gl-geocoder\n```<br>```js<br>import MapLibreGeocoder from '@maplibre/maplibre-gl-geocoder';\n>const geocoder = new MapLibreGeocoder({\n>  placeholder: 'Search…',\n>  // Choose any open service; the library ships with a built-in Nominatim adapter\n>  // Example using the public Nominatim instance (good for dev only)\n>  // For production you should self-host or use a paid provider.\n>  // The library will automatically translate Nominatim → Mapbox-style results.\n>  // If you prefer a different provider, pass a custom `fetch` function.\n>  // See the README for the `request` option.\n>  request: (url) => fetch(url).then(r => r.json()),\n>  // No accessToken needed\n>});\n>map.addControl(geocoder);\n>``` | The fork already ships CSS that uses `maplibregl-` and does **not** reference `mapboxgl.accessToken`. It also includes a small helper that converts the Nominatim JSON format into the shape expected by the control, so you don’t have to write a proxy yourself. This is the cleanest, least-maintenance-heavy path. |
+
+### Option A – Keep the original package
+
+1. **Remove the token** – delete any `accessToken` property you passed to the geocoder constructor.
+2. **Swap the endpoint** – the control expects a Mapbox-compatible response (`features` array with `place_name`, `center`, etc.).  
+   *If you call a raw Nominatim endpoint, you’ll need a tiny wrapper that maps Nominatim fields to the Mapbox shape.*  
+   Example wrapper (you can host it as a serverless function or just inline it if you’re okay with a client-side transform):
+
+   ```js
+   async function nominatimToMapbox(url) {
+     const resp = await fetch(url);
+     const data = await resp.json(); // GeoJSON FeatureCollection
+     const features = data.features.map(f => ({
+       type: 'Feature',
+       place_name: f.properties.display_name,
+       center: f.geometry.coordinates,
+       geometry: f.geometry,
+       properties: f.properties,
+     }));
+     return { features };
+   }
+
+   const geocoder = new MapboxGeocoder({
+     placeholder: 'Search…',
+     // the control will call this function internally
+     request: nominatimToMapbox,
+   });
+   ```
+
+3. **Patch the CSS** – duplicate the rules from `node_modules/@mapbox/mapbox-gl-geocoder/lib/mapbox-gl-geocoder.css` into your own stylesheet, renaming the prefix:
+
+   ```css
+   .maplibregl-ctrl-geocoder { /* copy everything from .mapboxgl-ctrl-geocoder */ }
+   .maplibregl-ctrl-geocoder .suggestions { /* … */ }
+   ```
+
+4. **Add the control** as usual:
+
+   ```js
+   map.addControl(geocoder);
+   ```
+
+### Option B – Switch to the MapLibre fork (recommended)
+
+1. **Install**:
+
+   ```bash
+   npm install @maplibre/maplibre-gl-geocoder
+   ```
+
+2. **Import and instantiate**:
+
+   ```js
+   import MapLibreGeocoder from '@maplibre/maplibre-gl-geocoder';
+
+   const geocoder = new MapLibreGeocoder({
+     placeholder: 'Search…',
+     // By default the fork uses the public Nominatim endpoint.
+     // For production replace with your own Nominatim or a paid provider.
+    ",PASS,1.00,,All assertions passed,
