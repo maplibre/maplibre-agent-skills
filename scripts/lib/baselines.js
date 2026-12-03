@@ -1,17 +1,6 @@
 /**
- * The baseline round a change of the generator pin starts.
- *
- * A config's baseline evidence, that each of its tests fails without the
- * skill, holds only for the generator that produced it. A scheduled run records
- * each baseline it grades in `evals/results/baseline-<date>.json`, with the
- * generator's id. A config with no such record keeps the evidence its results
- * doc cites, which predates those records and is taken to come from the
- * generator of the earliest run record that names one. A config whose evidence
- * came from a generator other than the pinned one is due for a baseline, which
- * a scheduled run grades with what its day has left. Every test that passes
- * without the skill, other than a negative test, is then a cut candidate.
- *
- * The publish job runs scripts/baseline-issue.js from this file, and it
+ * The baseline round a generator pin change starts: which configs are due for
+ * a baseline, and which tests then pass without the skill. The publish job
  * installs no packages, so nothing here imports one.
  */
 import { skillOf } from './eval-verdicts.js';

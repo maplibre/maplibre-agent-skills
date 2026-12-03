@@ -1,14 +1,9 @@
 #!/usr/bin/env node
 /**
- * Reads the baseline round a scheduled run recorded and gives the publish job
- * the issue for its cut candidates: `found`, and with it a `title` and `body`.
- * A run with no round, or one whose configs all failed without their skill
- * except for their negative tests, gives `found=false`.
+ * Gives the publish job the issue for a baseline round's cut candidates
+ * (`found`, `title`, `body`).
  *
  *   node scripts/baseline-issue.js [path/to/candidates.json]
- *
- * Env: EVAL_WORK_DIR or RUNNER_TEMP for the default path, and GITHUB_SERVER_URL,
- * GITHUB_REPOSITORY and GITHUB_RUN_ID for the run's link.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';

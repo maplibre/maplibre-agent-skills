@@ -11,13 +11,8 @@
  * withholds the skill from every config, keeps configs whose SKILL.md is not
  * written yet, and never re-runs a test.
  *
- * With EVAL_BASELINES=true, a run that plans its own configs then spends what
- * its day has left on the baseline round a generator pin change starts: each
- * config whose baseline evidence came from another generator runs with the
- * skill withheld, under the `baseline-<date>` name and in `<work dir>/baseline`,
- * and the tests it passes are written there as cut candidates
- * (scripts/lib/baselines.js). Those verdicts never reach the status sync, and
- * never fail the run.
+ * With EVAL_BASELINES=true, what the day has left then goes to the baseline
+ * round a generator pin change starts (scripts/lib/baselines.js).
  *
  * evals/README.md ("CI") says how a run plans its day, paces requests, re-runs
  * failures, bounds each child and ends on a provider's daily limit.
@@ -1159,10 +1154,8 @@ export async function runEvals({
 }
 
 /**
- * The baseline round after a run's own configs: each of `configs` runs with
- * its skill withheld under the `baseline-<date>` name, on what the day and the
- * run's budget have left, and `<work dir>/candidates.json` records, for each
- * one graded, the tests it passed: its cut candidates.
+ * Runs `configs` with the skill withheld as `baseline-<date>`, and writes each
+ * graded config's cut candidates to `<work dir>/candidates.json`.
  */
 export async function runBaselineRound({
   configs,
@@ -1369,8 +1362,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       ? longestWaiting({ configs, graded })
       : configs;
 
-  // A scheduled run also grades the baselines a generator pin change left
-  // from another generator, with what its day has left.
+  // The baselines a generator pin change left due, on scheduled runs.
   const pin = /^id:\s*(\S+)/m.exec(
     readFileSync('evals/prompts/lib/providers.yaml', 'utf8')
   )?.[1];
