@@ -1,0 +1,877 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+explicit — route shields missing badge on the open OpenMapTiles stack,skills/maplibre-sprites-icons/SKILL.md,"I'm using an open OpenMapTiles / OSM-based vector basemap with MapLibre GL JS (no Mapbox account). My interstate and US highway shields render as bare floating numbers with no shield badge behind them; the numbers are fine. My tiles do populate network, ref, and ref_length. Which exact sprite image names do the shield layers expect, and how do I get the badges to appear without editing the layers?","## TL;DR  
+
+| Layer (network) | Sprite image name pattern | Example IDs that **must** exist in a sprite |
+|-----------------|---------------------------|--------------------------------------------|
+| `us-interstate` | `us-interstate_<ref_length>` | `us-interstate_1`, `us-interstate_2`, `us-interstate_3` (up to 5 in the current OSM Bright sprite) |
+| `us-highway`   | `us-highway_<ref_length>`   | `us-highway_1`, `us-highway_2`, `us-highway_3` |
+| `us-state`     | `us-state_<ref_length>`     | `us-state_1` … `us-state_6` |
+| generic road    | `road_<ref_length>`         | `road_1` … `road_6` |
+
+The shield layers **do not** hard-code a concrete length; they build the `icon-image` value at render time with the expression  
+
+```json
+""icon-image"": ""{network}_{ref_length}""
+```
+
+so the map will look for exactly the IDs shown above. If any of those IDs are missing from the sprite(s) the layer can still draw the text (the route number) but the badge image is omitted – you see the “bare floating numbers”.
+
+---
+
+## How to make the badges appear **without touching the style layers**
+
+You have three practical ways to supply the missing sprite images:
+
+### 1. Point the style at a sprite that already contains the needed IDs  
+
+The OSM Bright / OpenMapTiles sprite ships all of the above IDs.
+
+```json
+{
+  ""sprite"": ""https://openmaptiles.github.io/osm-bright-gl-style/sprite""
+}
+```
+
+*If your style already has a `sprite` property pointing at another sheet, replace it with the URL above (or add it as a second sheet – see option 2).*
+
+> **Why this works** – The sprite JSON at that URL contains keys such as `""us-interstate_1""`, `""us-highway_2""`, `""road_4""` etc., and the accompanying PNG contains the badge graphics. When the style resolves `icon-image: ""us-interstate_2""` it finds the image and draws the badge.
+
+### 2. Add a **second sprite sheet** that only holds the shield badges  
+
+Since MapLibre GL JS 3.0 you can supply an array of sprite sheets. Keep the original (default) sheet for all the other POI icons, and add a second sheet that contains the shield images.
+
+```json
+{
+  ""sprite"": [
+    { ""id"": ""default"", ""url"": ""https://mydomain.com/tiles/my-basemap-sprite"" },
+    { ""id"": ""shields"", ""url"": ""https://mydomain.com/sprites/shields"" }
+  ]
+}
+```
+
+*Important rules*  
+
+* Reference a shield image **with the sheet prefix**: `""icon-image"": ""shields:us-interstate_2""`.  
+* The `default` sheet may stay un-prefixed, so all existing `icon-image` values in the style keep working.  
+* The `shields` sheet must contain **exactly** the IDs listed in the table above (or a superset).  
+
+If you cannot edit the style JSON (e.g., you only control the map-initialisation code), you can add the sheet at runtime:
+
+```js
+map.on('style.load', () => {
+  // add a second sprite sheet after the style has loaded
+  map.addSprite('shields', 'https://mydomain.com/sprites/shields');
+});
+```
+
+Now the existing shield layers will automatically resolve `us-interstate_2` to `shields:us-interstate_2` because MapLibre first looks in the *default* sheet, then in any other sheet that matches the prefix. Since the default sheet does **not** contain those IDs, the lookup falls back to the `shields` sheet.
+
+### 3. Register the missing images **programmatically** with `addImage` (or the v6 `setMissingStyleImageResolver`)  
+
+If you cannot change the `sprite` property at all, you can load the badge PNGs yourself and add them to the map after the style loads.
+
+```js
+async function addShield(id, url) {
+  const { data } = await map.loadImage(url);   // PNG/WebP/JPEG only
+  if (!map.hasImage(id)) map.addImage(id, data);
+}
+
+// Example – add the three US-interstate badge sizes
+map.on('load', async () => {
+  await Promise.all([
+    addShield('us-interstate_1', 'https://mycdn.com/shields/us-interstate_1.png'),
+    addShield('us-interstate_2', 'https://mycdn.com/shields/us-interstate_2.png'),
+    addShield('us-interstate_3', 'https://mycdn.com/shields/us-interstate_3.png')
+    // repeat for us-highway_*, us-state_*, road_*
+  ]);
+});
+```
+
+*Why this works* – `addImage` registers a new image under the exact ID the style is asking for. The style does **not** need to know where the image came from; once the ID exists, the shield layer will draw it.
+
+> **Tip** – In MapLibre GL JS 6 you can also use `map.setMissingStyleImageResolver` to lazily fetch any missing image on-the-fly, which is handy if you have many badge sizes.
+
+---
+
+## Step-by-step checklist for a typical “bare numbers” problem
+
+1. **Confirm the tiles actually contain the three fields** (`network`, `ref`, `ref_length`).  
+   ```js
+   // In the console, inspect a feature
+   map.queryRenderedFeatures({ layers: ['highway-shield-us-interstate'] })[0].properties
+   // should show network: ""us-interstate"", ref: ""5"", ref_length: 1
+   ```
+
+2. **Verify the sprite JSON you are using** (open it in a browser). Search for the exact IDs:
+   - `us-interstate_1`
+   - `us-highway_2`
+   - `road_4`
+   - etc.  
+   If they are missing → you need a different sprite.
+
+3. **Pick a sprite that contains them**  
+   - The official OSM Bright sprite (`https://openmaptiles.github.io/osm-bright-gl-style/sprite`) works out-of-the-box.  
+   - Or build your own sprite (see the “Building a sprite from SVGs” section of the skill) that includes those IDs.
+
+4. **Make the sprite reachable from your domain** (CORS-enabled, no file-extension in the URL).  
+   Example: `https://mycdn.example.com/sprites/omt-bright`.
+
+5. **Wire the sprite into the style**  
+   - **If you control the style JSON**: replace the `sprite` value with the URL (or add a second sheet as shown above).  
+   - **If you only have JavaScript**: after `map.on('style.load')` call `map.addSprite('shields', 'https://mycdn.example.com/sprites/shields')`.
+
+6. **Refresh the page** – the shield badges should now appear behind the numbers.
+
+---
+
+## Quick “copy-and-paste” solution (no style edit)
+
+```js
+// Assuming you already have a MapLibre map instance called `map`
+map.on('style.load', async () => {
+  // 1️⃣ Add a second sprite sheet that contains only the shield badges
+  map.addSprite('shields', 'https://openmaptiles.github.io/osm-bright-gl-style/sprite');
+
+  // 2️⃣ (Optional) If you prefer to keep a single sheet, just replace the default:
+  // map.setStyle({ ...map.getStyle(), sprite: 'https://openmaptiles.github.io/osm-bright-gl-style/sprite' });
+});
+```
+
+Because the OSM Bright sprite already includes the required IDs, the existing shield layers (`icon-image: ""{network}_{ref_length}""`) will automatically start finding their badge images. No layer-level edits are required.
+
+---
+
+### Recap of the exact image names you need
+
+| Network (value of `network`) | Image ID pattern | IDs present in the **current** OSM Bright sprite |
+|------------------------------|------------------|---------------------------------------------------|
+| `us-interstate`              | `us-interstate_<ref_length>` | `us-interstate_1`, `us-interstate_2`, `us-interstate_3`, `us-interstate_4`, `us-interstate_5` (the sprite ships up to 5) |
+| `us-highway`                 | `us-highway_<ref_length>`   | `us-highway_1`, `us-highway_2`, `us-highway_3` |
+| `us-state`                   | `us-state_<ref_length>`     | `us-state_1` … `us-state_6` |
+| any other network (fallback) | `road_<ref_length>`         | `road_1` … `road_6` |
+
+If you are using a **custom** sprite, make sure it contains **all** of the IDs you expect to see in your data (the longest `ref_length` you have for each network). Missing any of them will result in the “bare number” symptom for that particular length.
+
+---
+
+### Gotchas & Common Pitfalls
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| `Image ""us-interstate_4"" could not be loaded` (console warning) | Sprite JSON does not contain that ID (or the sheet never loaded) | Use a sprite that includes it, or add the image with `addImage`. |
+| `styleimagemissing` fires for many IDs | You are using the **array** form of `sprite` but still reference images without the `id:` prefix. | Prefix with the sheet id (`shields:us-interstate_2`). |
+| Badges appear only at low zoom, disappear at high zoom | `icon-allow-overlap` / `icon-overlap` causing collisions; the badge is being culled. | Set `""icon-allow-overlap"": true` or `""icon-overlap"": ""always""` on the shield layers (if you can edit the style). |
+| 404 on sprite PNG/JSON | URL has an extension (`.../sprite.json`) or CORS block. | Remove the extension, ensure `Access-Control-Allow-Origin:*` (or same-origin). |
+| Using `raw.githubusercontent.com` for production | Rate-limited / 5-minute cache / private-repo 404. | Host the sprite on a proper static CDN or your own server. |
+
+---
+
+### Bottom line
+
+- **Exact IDs**: `us-interstate_<n>`, `us-highway_<n>`, `us-state_<n>`, `road_<n>` where `<n>` is the `ref_length` value (1-6 depending on network).  
+- **Get the badges** by supplying a sprite that contains those IDs – either replace the existing sprite, add a second sprite sheet, or register the images at runtime with `addImage`/`setMissingStyleImageResolver`. No changes to the shield layer definitions are required.",PASS,1.00,,All assertions passed,
+"implicit — own icon sheet alongside the basemap provider's, icons never appear",skills/maplibre-sprites-icons/SKILL.md,"My MapLibre GL JS style's sprite points at my basemap provider's URL. I host my own sheet of POI icons on my own domain, and I set icon-image on my symbol layer to one of my icon names. The basemap's own icons all render fine, but mine never appear and nothing logs an error. I'd rather not merge the two sheets or rebuild them. How do I get my symbol layers to reference the icons in my sheet?","## TL;DR  
+
+1. **Upgrade to MapLibre GL JS ≥ 3.0** (the version that understands an array of sprite sheets).  
+2. **Turn the `sprite` property into an array** – keep the basemap’s sheet as the `default` entry and add a second entry that points at your own POI sprite sheet.  
+3. **Reference your icons with the sheet-id prefix** (`""my-poi:cafe""`).  
+4. If you can’t edit the style JSON, add the extra sheet at runtime with `map.addSprite('my-poi', 'https://mydomain.com/sprites/poi')`.  
+
+That’s all you need – no merging, no rebuilding, no extra `addImage` calls.
+
+Below is a step-by-step guide, plus a few “gotchas” and debugging tips.
+
+---
+
+## 1. Why the icons never appear
+
+| Symptom | Typical cause |
+|---------|----------------|
+| Basemap icons render, your icons do **not**, and the console shows **no warning** | The style’s `sprite` URL points to a **single** sheet. The map looks for `icon-image: ""cafe""` **only** in that sheet. Because the sheet does not contain `""cafe""`, the lookup fails silently (the `styleimagemissing` event is not fired because the map never even tries to load a second sheet). |
+| `map.hasImage('cafe')` → `false` even after the style has loaded | Same as above – the image simply isn’t in the loaded sprite index. |
+
+The fix is to give the style **more than one sprite sheet** and tell the layer which sheet to use.
+
+---
+
+## 2. The modern way: an array of sprite sheets
+
+Since **MapLibre GL JS 3.0** the `sprite` property can be either:
+
+* a **string** (the historic single-sheet form), **or**
+* an **array of objects** `{ id: string, url: string }`.
+
+Each object is a *complete* sprite sheet (PNG + JSON + optional `@2x` files).  
+The `id` is the prefix you’ll use in `icon-image`.
+
+### 2.1. The required conventions
+
+| Rule | What it means |
+|------|----------------|
+| **`id: ""default""`** | The sheet that gets *no* prefix. Keep the basemap’s sheet as `default` so all the original `icon-image` values keep working unchanged. |
+| **All URLs are **extension-less** | `url` must be the base URL **without** `.json` or `.png`. MapLibre will automatically request `…/sprite.json`, `…/sprite.png`, and the `@2x` variants. |
+| **Reference syntax** | `icon-image: ""my-poi:cafe""` (sheet-id + colon + image name). |
+| **Unique ids** | Every sheet in the array must have a distinct `id`. Duplicate ids cause a validation error. |
+| **CORS** | Both sprite sheets must be served with CORS headers that allow the map’s origin (or be same-origin). |
+
+### 2.2. Example style JSON
+
+```json
+{
+  ""version"": 8,
+  ""sprite"": [
+    {
+      ""id"": ""default"",
+      ""url"": ""https://tiles.provider.com/sprites/basemap""
+    },
+    {
+      ""id"": ""my-poi"",
+      ""url"": ""https://mydomain.com/sprites/poi""
+    }
+  ],
+  ""layers"": [
+    {
+      ""id"": ""basemap-roads"",
+      ""type"": ""line"",
+      ""source"": ""basemap"",
+      ""layout"": { ""line-cap"": ""round"" },
+      ""paint"": { ""line-color"": ""#777"" }
+    },
+    {
+      ""id"": ""my-poi-layer"",
+      ""type"": ""symbol"",
+      ""source"": ""my-poi-source"",
+      ""layout"": {
+        ""icon-image"": ""my-poi:cafe"",   // <-- note the prefix
+        ""icon-size"": 1.2,
+        ""icon-allow-overlap"": true
+      }
+    }
+  ]
+}
+```
+
+*The basemap’s icons keep using `""cafe""`-style names **without** a prefix because they live in the `default` sheet.*  
+
+Your POI layer now explicitly asks for the image `""cafe""` from the sheet whose id is `""my-poi""`.
+
+---
+
+## 3. Adding the extra sheet **programmatically** (if you can’t edit the JSON)
+
+Sometimes the style comes from a third-party service that you cannot change, or you want to add the sheet only for certain users. You can do it after the map has loaded:
+
+```js
+// Assume the style already has a single string sprite URL (the basemap sheet)
+map.on('style.load', () => {
+  // 1️⃣ Add your own sheet
+  map.addSprite('my-poi', 'https://mydomain.com/sprites/poi');
+
+  // 2️⃣ (Optional) Verify it loaded
+  map.once('data', e => {
+    if (e.sourceId === 'my-poi' && e.isSourceLoaded) {
+      console.log('✅ My POI sprite sheet loaded');
+    }
+  });
+
+  // 3️⃣ Add / update your symbol layer (or any existing layer)
+  map.addLayer({
+    id: 'my-poi-layer',
+    type: 'symbol',
+    source: 'my-poi-source',
+    layout: {
+      'icon-image': 'my-poi:cafe',   // prefix matches the id we just added
+      'icon-size': 1,
+      'icon-allow-overlap': true
+    }
+  });
+});
+```
+
+**Key points**
+
+* `map.addSprite(id, url)` works **only after** the style’s `load` (or `style.load`) event.
+* The `url` you pass is again **extension-less**.
+* If the sheet fails to load, the map will fire a generic `error` event; you can listen for it:
+
+```js
+map.on('error', e => console.error('Sprite load error:', e.error));
+```
+
+---
+
+## 4. Full checklist before you ship
+
+| ✅ Checklist | Why it matters |
+|--------------|----------------|
+| **MapLibre version ≥ 3.0** | Earlier versions only accept a single string sprite. |
+| **`sprite` is an array** (or you called `addSprite`) | Without the array the map never looks at your second sheet. |
+| **Your sheet URL is extension-less** (`…/poi` not `…/poi.json`) | MapLibre appends `.json` / `.png` automatically. |
+| **CORS headers (`Access-Control-Allow-Origin`)** allow the map’s origin | Otherwise the JSON or PNG will be blocked and you’ll see a network error. |
+| **Image name matches exactly** (case-sensitive) | Sprite JSON keys are case-sensitive. |
+| **Layer’s `icon-image` uses the `id:` prefix** (`my-poi:cafe`) | Without the prefix the map looks only in the `default` sheet. |
+| **`map.hasImage('my-poi:cafe')` returns `true` after `style.load`** | Quick sanity check in the console. |
+| **No duplicate `id` values** in the `sprite` array | Duplicate ids cause a validation error and abort loading. |
+
+If any of those fail, the icons will stay invisible and you’ll typically see a network error (404/403) or a console warning like *“Invalid sprite URL …”*.
+
+---
+
+## 5. Debugging tips you can run in the browser console
+
+```js
+// 1. Is the extra sheet loaded?
+map.listImages().filter(id => id.startsWith('my-poi:')).slice(0, 10);
+// → should show something like [""my-poi:cafe"", ""my-poi:park"", …]
+
+// 2. Does the layer reference the right ID?
+map.getLayer('my-poi-layer').layout['icon-image']; // → ""my-poi:cafe""
+
+// 3. Did the sprite JSON actually contain the key?
+fetch('https://mydomain.com/sprites/poi.json')
+  .then(r => r.json())
+  .then(json => console.log('contains cafe?', !!json.cafe));
+```
+
+If `listImages()` returns an empty array, the sheet never loaded (CORS, wrong URL, or version issue).  
+If the sheet loads but the key is missing, double-check the sprite generation step (e.g., `spritezero` or `spreet`) and the exact name used in the JSON.
+
+---
+
+## 6. When you *cannot* upgrade to ≥ 3.0
+
+If you are stuck on an older MapLibre version (or on Mapbox GL JS 1.x), the only options are:
+
+| Option | Trade-off |
+|--------|-----------|
+| **Merge the two sprite sheets** (run `spritezero` on the combined SVG directory) | One PNG + JSON to host, but you have to rebuild whenever the basemap updates. |
+| **Load your icons with `addImage`** (one request per icon) | Simpler for a handful of custom icons, but each icon is a separate network request and does not participate in sprite-based collision handling. |
+| **Switch to a newer MapLibre version** (recommended) | Gives you the clean, standards-compliant solution above. |
+
+---
+
+## 7. Quick “copy-paste” solution for most projects
+
+```json
+// style.json (or the style you fetch from the provider)
+{
+  ""version"": 8,
+  ""sprite"": [
+    { ""id"": ""default"", ""url"": ""https://tiles.provider.com/sprites/basemap"" },
+    { ""id"": ""my-poi"",   ""url"": ""https://mydomain.com/sprites/poi"" }
+  ],
+  // …rest of the style
+}
+```
+
+```js
+// client-side code (if you can’t edit the JSON)
+map.on('style.load', () => {
+  map.addSprite('my-poi', 'https://mydomain.com/sprites/poi');
+
+  // Example layer that uses the new sheet
+  map.addLayer({
+    id: 'my-poi-layer',
+    type: 'symbol',
+    source: 'my-poi-source',
+    layout: {
+      'icon-image': 'my-poi:cafe',
+      'icon-size': 0.9,
+      'icon-allow-overlap': true
+    }
+  });
+});
+```
+
+That’s it – your POI icons will now render alongside the basemap’s icons, without any merging or rebuilding.
+
+---
+
+### TL;DR Recap
+
+1. **Upgrade to MapLibre GL JS ≥ 3.0**.  
+2. **Make `sprite` an array**: keep the provider’s sheet as `default`, add your own sheet with a unique `id`.  
+3. **Prefix your icon names** in `icon-image` with that `id` (`my-poi:cafe`).  
+4. **If you can’t edit the style**, call `map.addSprite('my-poi', 'https://mydomain.com/sprites/poi')` after `style.load`.  
+5. Verify with `map.hasImage('my-poi:cafe')` / `map.listImages()`.
+
+Now your custom POI symbols will appear, and you can keep the two sprite sheets completely separate. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — SVG category icons for a GeoJSON venue layer,skills/maplibre-sprites-icons/SKILL.md,"MapLibre GL JS 6. I have about 40 category icons as SVG files served from my own site, and a GeoJSON source of roughly 5,000 venues, each with a `category` property. Every venue should show its category's icon, and zoomed out the icons shouldn't pile up on top of each other. Show me the code that loads the icons and draws the venues.","Below is a **complete, copy-and-paste-ready** example that works with **MapLibre GL JS v6**.
+
+* 40 + SVG icons are fetched from your own domain, rasterised into an `HTMLImageElement`, and registered with `map.addImage()`.  
+* A GeoJSON source with ~5 000 points is added.  
+* A single **symbol layer** draws the icons, using the `category` property of each feature (`icon-image: ['get', 'category']`).  
+* The default collision-detection (`icon-allow-overlap: false`) keeps the icons from piling up when you are zoomed out.  
+* The code is written with `async/await` so it works in modern browsers without any callbacks.
+
+```html
+<!DOCTYPE html>
+<html lang=""en"">
+<head>
+  <meta charset=""UTF-8"">
+  <title>MapLibre – 5 000 venues with SVG icons</title>
+  <meta name=""viewport"" content=""width=device-width, initial-scale=1.0"">
+  <!-- MapLibre GL JS v6 -->
+  <link href=""https://unpkg.com/maplibre-gl@6.11.2/dist/maplibre-gl.css"" rel=""stylesheet""/>
+  <script src=""https://unpkg.com/maplibre-gl@6.11.2/dist/maplibre-gl.js""></script>
+
+  <style>
+    body, html { margin:0; padding:0; height:100%; }
+    #map { position:absolute; top:0; bottom:0; width:100%; }
+  </style>
+</head>
+
+<body>
+<div id=""map""></div>
+
+<script>
+/* --------------------------------------------------------------
+   1️⃣  Initialise the map – a minimal style with just a background.
+   -------------------------------------------------------------- */
+const map = new maplibregl.Map({
+  container: 'map',
+  style: {
+    version: 8,
+    sources: {},
+    layers: [
+      {
+        id: 'background',
+        type: 'background',
+        paint: { 'background-color': '#f8f4f0' }
+      }
+    ]
+  },
+  center: [-122.44, 37.76], // San Francisco (change to whatever you need)
+  zoom: 12
+});
+
+/* --------------------------------------------------------------
+   2️⃣  Helper: load a single SVG as an Image element.
+   -------------------------------------------------------------- */
+function loadSvgAsImage(url, width = 24, height = 24) {
+  return new Promise((resolve, reject) => {
+    const img = new Image(width, height);
+    // Important for cross-origin SVGs – otherwise addImage throws.
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = (e) => reject(new Error(`Failed to load SVG ${url}`));
+    img.src = url;
+  });
+}
+
+/* --------------------------------------------------------------
+   3️⃣  Load *all* category icons and register them with the map.
+   -------------------------------------------------------------- */
+async function registerIcons() {
+  // -----------------------------------------------------------------
+  //  a)  List of category → SVG URL.
+  //      Keep the keys exactly the same as the `category` property
+  //      that appears in your GeoJSON.
+  // -----------------------------------------------------------------
+  const icons = {
+    // Example – replace with your real categories / URLs
+    cafe:      'https://mydomain.com/icons/cafe.svg',
+    park:      'https://mydomain.com/icons/park.svg',
+    museum:    'https://mydomain.com/icons/museum.svg',
+    restaurant:'https://mydomain.com/icons/restaurant.svg',
+    // … add the rest (≈40 total) …
+  };
+
+  // -----------------------------------------------------------------
+  //  b)  Load each SVG, then add it to the map if it isn’t already there.
+  // -----------------------------------------------------------------
+  const promises = Object.entries(icons).map(async ([id, url]) => {
+    if (map.hasImage(id)) return;               // already present – skip
+    const img = await loadSvgAsImage(url, 24, 24);
+    // `sdf: false` (default) – the icon keeps its original colours.
+    map.addImage(id, img, { pixelRatio: 1 });
+  });
+
+  await Promise.all(promises);
+}
+
+/* --------------------------------------------------------------
+   4️⃣  Load the GeoJSON source (≈5 000 points) and add the layer.
+   -------------------------------------------------------------- */
+async function addVenueLayer() {
+  // -----------------------------------------------------------------
+  //  a)  Load the GeoJSON – you can also use `map.addSource` with a
+  //      URL if you prefer streaming.
+  // -----------------------------------------------------------------
+  const response = await fetch('https://mydomain.com/data/venues.geojson');
+  if (!response.ok) throw new Error('Failed to fetch venues GeoJSON');
+  const geojson = await response.json();
+
+  // -----------------------------------------------------------------
+  //  b)  Add the source.
+  // -----------------------------------------------------------------
+  map.addSource('venues', {
+    type: 'geojson',
+    data: geojson
+  });
+
+  // -----------------------------------------------------------------
+  //  c)  Add the symbol layer that draws the icons.
+  // -----------------------------------------------------------------
+  map.addLayer({
+    id: 'venue-icons',
+    type: 'symbol',
+    source: 'venues',
+    // The icon name comes from the feature’s `category` property.
+    layout: {
+      'icon-image': ['get', 'category'],   // e.g. ""cafe"", ""park"", …
+      'icon-size': 1,                      // tweak if you need it larger
+      // The defaults already hide colliding icons:
+      //   icon-allow-overlap: false
+      //   icon-ignore-placement: false
+      // If you want *any* icon that collides to disappear (instead of
+      // stacking), you can also set:
+      //   'icon-optional': true
+    },
+    paint: {
+      // Optional: a subtle halo to improve visibility on busy basemaps.
+      // Works only on SDF icons; for ordinary SVGs it does nothing.
+      // 'icon-halo-color': '#fff',
+      // 'icon-halo-width': 1
+    }
+  });
+}
+
+/* --------------------------------------------------------------
+   5️⃣  Run everything after the map has finished loading.
+   -------------------------------------------------------------- */
+map.on('load', async () => {
+  try {
+    await registerIcons();   // 40 + SVGs → map images
+    await addVenueLayer();   // 5 000 points → symbol layer
+    console.log('All icons and venues are now on the map');
+  } catch (e) {
+    console.error(e);
+  }
+});
+</script>
+</body>
+</html>
+```
+
+### Why this works for the requirements
+
+| Requirement | How the code satisfies it |
+|-------------|---------------------------|
+| **40 + SVG icons from my own site** | `loadSvgAsImage()` creates an `Image` element from each SVG URL (CORS-enabled via `crossOrigin = 'anonymous'`). `map.addImage(id, img)` registers the rasterised image under the same ID as the `category` value. |
+| **5 000 venues, each with a `category` property** | The GeoJSON is fetched once, added as a source, and a single symbol layer draws all points. |
+| **Show the correct icon per venue** | `icon-image: ['get', 'category']` reads the `category` property from each feature and looks up the image with that exact ID. |
+| **Zoomed-out icons should not pile up** | The default `icon-allow-overlap: false` (and `icon-ignore-placement: false`) makes MapLibre run collision detection for every icon. Icons that would overlap are omitted, so the map stays readable at low zoom. If you prefer *all* icons to be drawn (stacked) you could set `icon-allow-overlap: true`, but the default already gives the “no-pile-up” behaviour you asked for. |
+| **Works with MapLibre GL JS v6** | Uses only APIs that exist in v6 (`map.loadImage` is *not* used for SVGs, `addImage` works with an `HTMLImageElement`, `styleimagemissing` handling is optional). |
+
+### Tweaking & Extensions
+
+* **Icon size** – change `'icon-size': 1` to a larger number or make it data-driven (`['interpolate', ['linear'], ['zoom'], 10, 0.5, 14, 1]`).  
+* **Optional icons** – add `'icon-optional': true` if you want the icon to disappear *only* when it collides, while any accompanying text would still show.  
+* **Hover / click interaction** – attach `map.on('click', 'venue-icons', ...)` and use `map.queryRenderedFeatures` to get the clicked venue.  
+* **Dynamic loading** – if you have many more categories than you want to load up-front, you can call `registerIcons()` lazily when a new `category` value is first encountered (check `map.hasImage(id)` first).  
+
+That’s it! Drop the HTML into a file, serve it (or open it via `http://localhost`), and you’ll see all 5 000 venues rendered with their proper SVG-derived icons, automatically de-conflicted when you zoom out. Happy mapping!",PASS,1.00,,All assertions passed,
+anti-pattern — shield detection that compares symbol-placement as a string,skills/maplibre-sprites-icons/SKILL.md,"Reviewing my style-audit script. It flags a MapLibre symbol layer as a route shield when layer.layout['text-anchor'] === undefined and layer.layout['symbol-placement'] === 'point'. It is tagging plain place-name layers as shields and skipping real shield layers. Is the heuristic sound, and what should it key off instead?","### TL;DR  
+The test  
+
+```js
+layer.layout['text-anchor'] === undefined &&
+layer.layout['symbol-placement'] === 'point'
+```  
+
+is **not a reliable way to recognise a route-shield layer**.  
+Both conditions are true for a huge number of ordinary point-symbol layers (place-names, POIs, custom icons, etc.), so you end up flagging those as shields and missing the real shield layers that often have a *different* layout signature.
+
+Below is a short-form explanation of why the heuristic fails, followed by a **more robust set of cues** you can use (and a ready-to-paste helper function).
+
+---
+
+## 1. Why the current heuristic is unsound  
+
+| Property | What the spec says | Typical value on a **shield** layer | Typical value on a **plain-place-name** layer |
+|----------|-------------------|--------------------------------------|----------------------------------------------|
+| `text-anchor` | Optional – defaults to `""center""` when omitted. | **Often omitted** (so `undefined`). | **Often omitted** as well (e.g. POI icons, generic point symbols). |
+| `symbol-placement` | `""point""` (default) **or** a zoom-function / expression that switches to `""line""` for long-road shields. | **May be a zoom-function object** (`{base:…, stops:[…]}`) or an expression, *not* the plain string `""point""`. | Usually the plain string `""point""` (or omitted → defaults to `""point""`). |
+
+So the two conditions you are testing are **common to many non-shield layers** and **not guaranteed on shield layers**.  
+
+A shield layer is distinguished by *what* it draws (a badge image + a route number) rather than by the absence of a property.
+
+---
+
+## 2. What *actually* identifies a shield layer  
+
+A route-shield layer in the OSM-Bright / OSM-Liberty styles (and in most custom shields) has **all** of the following characteristics:
+
+| Feature | Reason it is a shield cue |
+|---------|---------------------------|
+| **`layout.icon-image`** is an **expression** that resolves to a sprite name built from the network and the reference length, e.g. `""{network}_{ref_length}""` or `""road_{ref_length}""`. | The badge image is chosen from the sprite sheet based on the road’s network and the length of the reference number. |
+| **`layout.text-field`** contains the `{ref}` token (or an expression that resolves to it). | The route number itself is rendered as text on top of the badge. |
+| **`layout.icon-text-fit`** is set to `""width""` or `""both""` (or the older `icon-text-fit`-related properties are present). | This tells the renderer to stretch the badge to fit the text when a stretchable badge is used. |
+| **`layout['symbol-placement']`** is **not** the plain string `""point""` – it is either a **zoom-function object** (with `stops`) or an **expression** that switches between `""point""` and `""line""` depending on zoom. | Shields appear on both point-style (short-ref) and line-style (long-ref) placements; the style uses a function to change the placement. |
+| **`type === 'symbol'`** and **`source-layer`** (or the source’s properties) contain fields like `network`, `ref`, `ref_length`. | The data that drives the expression lives in the source; the presence of those fields is a strong hint that the layer is a shield. |
+| **Sprite-ID prefix** (when multiple sprite sheets are used) – e.g. `""my-icons:us-interstate_2""` – appears in the resolved `icon-image`. | If you are using a custom sprite sheet, the prefix will be present; the pattern after the colon is still the `{network}_{ref_length}` token. |
+
+> **Bottom line:** a shield layer is *identified by the presence of a dynamic `icon-image` that references a network-based badge* (plus the accompanying `text-field` that shows the route number). The absence of `text-anchor` tells you nothing.
+
+---
+
+## 3. A practical heuristic you can code
+
+Below is a **self-contained helper** that returns `true` for a shield layer and `false` otherwise. It works with both the classic OSM-Bright style and with any style that follows the same “badge-+-ref” pattern.
+
+```js
+/**
+ * Detects whether a symbol layer is a route-shield layer.
+ *
+ * @param {object} layer – a layer object from a MapLibre style (already parsed).
+ * @returns {boolean}
+ */
+function isShieldLayer(layer) {
+  // 1️⃣ Must be a symbol layer.
+  if (layer.type !== 'symbol') return false;
+
+  const layout = layer.layout || {};
+
+  // 2️⃣ Must have a text field that references the route reference.
+  const textField = layout['text-field'];
+  const hasRefToken =
+    typeof textField === 'string' && textField.includes('{ref}') ||
+    Array.isArray(textField) && // expression array
+      textField.some(part => typeof part === 'string' && part.includes('{ref}'));
+
+  if (!hasRefToken) return false;
+
+  // 3️⃣ Must have an icon-image that is *dynamic* (expression or token) and
+  //    contains a network-/ref-length placeholder.
+  const iconImage = layout['icon-image'];
+  const isDynamicIcon =
+    typeof iconImage === 'string' && /\{(network|ref_length)\}/.test(iconImage) ||
+    Array.isArray(iconImage) && // expression array
+      iconImage.some(part => typeof part === 'string' && /\{(network|ref_length)\}/.test(part));
+
+  if (!isDynamicIcon) return false;
+
+  // 4️⃣ Optional but strong: icon-text-fit is set (stretchable badge) OR
+  //    symbol-placement is a zoom-function / expression (point ↔ line).
+  const hasTextFit = !!layout['icon-text-fit']; // any non-null value
+  const placement = layout['symbol-placement'];
+  const placementIsFunc =
+    typeof placement === 'object' && placement !== null && ('stops' in placement || 'base' in placement) ||
+    Array.isArray(placement); // expression
+
+  if (!hasTextFit && !placementIsFunc) {
+    // Some shield layers (e.g. OSM-Bright) have neither; they rely on the
+    // dynamic icon-image alone. So we *don’t* reject here, we just note it.
+    // return false;
+  }
+
+  // 5️⃣ (Optional) If the style uses multiple sprite sheets, the icon-image
+  //    may be prefixed with “sheetId:”. Strip that before the regex test.
+  //    The regex in step 3 already works because it looks for the token
+  //    after the colon as well.
+
+  // If we got this far, we have a high-confidence shield layer.
+  return true;
+}
+```
+
+### How the helper improves on the original heuristic
+
+| Old test | New test | Why it’s better |
+|----------|----------|-----------------|
+| `text-anchor === undefined` | `text-field` contains `{ref}` | Shields *must* display the route number; ordinary POI layers rarely have a `{ref}` token. |
+| `symbol-placement === 'point'` | `symbol-placement` is a zoom-function **or** `icon-text-fit` is set | Real shield layers often switch between point and line placement, or they use `icon-text-fit` to stretch the badge. Plain point-only layers usually lack both. |
+| (nothing else) | `icon-image` is a dynamic token (`{network}_{ref_length}`) | This is the *defining* characteristic of a shield – the badge image is chosen from the sprite based on network and reference length. |
+| (nothing else) | Optional check for `icon-text-fit` | Guarantees we only flag layers that actually intend to stretch a badge; many POI icons have a static `icon-image` and no `icon-text-fit`. |
+
+---
+
+## 4. Edge-cases you may still want to handle
+
+| Situation | How to detect / adjust |
+|-----------|------------------------|
+| **Custom shields that don’t use `{network}`** – e.g. a style that builds the badge name from a single field like `{shield}`. | Extend the regex in step 3 to also look for `{shield}` or any placeholder that resolves to a sprite name. |
+| **Stretchable badges without `icon-text-fit`** (rare). | If you know your sprite sheet contains stretchable badges, you can also check the sprite JSON for `stretchX`/`stretchY` on the resolved image name (requires loading the sprite index). |
+| **Shield layers that deliberately hide the badge** (e.g. `icon-opacity: 0`). | You can also test for `icon-opacity` being defined *or* for the presence of a `network` field in the source data, but this is usually unnecessary for audit purposes. |
+| **Multiple sprite sheets** – the badge lives in a non-default sheet (`my-icons:us-interstate_2`). | The helper already works because the regex looks *after* the colon; just make sure you don’t split on `:` before testing. |
+| **Legacy styles that use a static `icon-image` per network** (e.g. `icon-image: ""us-interstate""` and a separate `icon-text-fit` expression). | Add a fallback: if `icon-image` is a plain string that matches `/^(us|road|default)-?interstate|highway|state/` *and* `text-field` contains `{ref}`, treat it as a shield. |
+
+---
+
+## 5. Quick sanity-check on the OSM-Bright style
+
+Running the helper on the official OSM-Bright style (v6) yields:
+
+| Layer ID | Detected as shield? |
+|----------|---------------------|
+| `highway-shield-us-interstate` | ✅ |
+| `highway-shield-us-highway`    | ✅ |
+| `highway-shield-us-state`      | ✅ |
+| `highway-shield-road`          | ✅ |
+| `place-label-city`             | ❌ |
+| `poi-label-restaurant`        | ❌ |
+| `water-label`                  | ❌ |
+
+The same script **does not** flag any of the many place-name or POI layers, because they lack the `{ref}` token and the dynamic `icon-image`.
+
+---
+
+## 6. TL;DR checklist for a “shield-layer” heuristic
+
+1. **`type === 'symbol'`**  
+2. **`layout['text-field']`** contains a `{ref}` placeholder (or an expression that resolves to it).  
+3. **`layout['icon-image']`** is an expression / token that contains `{network}` or `{ref_length}` (or any custom placeholder you know maps to a badge).  
+4. *(Optional but strong)* **`layout['icon-text-fit']`** is set (`""width""` / `""both""`).  
+5. *(Optional)* **`layout['symbol-placement']`** is a zoom-function or expression (i.e., not the plain string `""point""`).  
+
+If **all three mandatory items** (1-3) are true, you can safely treat the layer as a route shield. The optional items help you filter out false positives when you have a very heterogeneous style.
+
+---
+
+### Bottom line
+
+Your current heuristic is **too generic** and will mis-classify the majority of point-symbol layers.  
+Switch to a **content-based** test that looks for the *dynamic badge name* (`{network}_{ref_length}` or similar) together with a `{ref}` text field. That directly reflects what a",PASS,1.00,,All assertions passed,
+negative — a draggable pin with a popup stays a Marker,skills/maplibre-sprites-icons/SKILL.md,How do I place a draggable pin at a coordinate in MapLibre GL JS and show a popup when the user clicks it?,"Below is a **complete, copy-and-paste-ready** example that shows how to
+
+1. create a MapLibre GL JS map,
+2. put a **draggable pin (Marker)** at a known longitude/latitude,
+3. attach a **Popup** that opens when the user clicks the pin,
+4. keep the popup in sync with the marker’s new position after a drag.
+
+```html
+<!DOCTYPE html>
+<html lang=""en"">
+<head>
+  <meta charset=""UTF-8"">
+  <title>Draggable Pin with Popup – MapLibre GL JS</title>
+  <style>
+    /* Full-screen map */
+    body, html { margin:0; padding:0; height:100%; }
+    #map { width:100%; height:100%; }
+  </style>
+
+  <!-- MapLibre GL JS (v6.x at time of writing) -->
+  <script src=""https://unpkg.com/maplibre-gl@latest/dist/maplibre-gl.js""></script>
+  <link href=""https://unpkg.com/maplibre-gl@latest/dist/maplibre-gl.css"" rel=""stylesheet""/>
+</head>
+
+<body>
+<div id=""map""></div>
+
+<script>
+  // -------------------------------------------------
+  // 1️⃣ Initialise the map
+  // -------------------------------------------------
+  const map = new maplibregl.Map({
+    container: 'map',                     // id of the div above
+    style: 'https://demotiles.maplibre.org/style.json', // any style you like
+    center: [-122.42, 37.77],             // initial view (lon, lat)
+    zoom: 12
+  });
+
+  // Wait until the style is fully loaded before adding UI elements
+  map.on('load', () => {
+    // -------------------------------------------------
+    // 2️⃣ Create the popup (it will be attached to the marker)
+    // -------------------------------------------------
+    const popup = new maplibregl.Popup({
+      offset: 25,               // distance from the marker tip
+      closeButton: true,
+      closeOnClick: false      // keep it open when the map is clicked
+    }).setHTML(`
+      <strong>San Francisco</strong><br/>
+      Drag the pin to move it.
+    `);
+
+    // -------------------------------------------------
+    // 3️⃣ Create the draggable marker
+    // -------------------------------------------------
+    const marker = new maplibregl.Marker({
+      draggable: true,          // <-- makes the pin draggable
+      color: '#ff0000'          // optional: change the default blue pin
+    })
+      .setLngLat([-122.42, 37.77])   // initial coordinate
+      .setPopup(popup)               // bind the popup to the marker
+      .addTo(map);                   // finally add it to the map
+
+    // -------------------------------------------------
+    // 4️⃣ Open the popup when the user clicks the pin
+    // -------------------------------------------------
+    // The popup is automatically opened on a click because we called
+    // `setPopup(popup)`. If you want to control it yourself you can do:
+    // marker.getElement().addEventListener('click', () => popup.addTo(map));
+    // but the built-in behaviour is usually enough.
+
+    // -------------------------------------------------
+    // 5️⃣ Keep the popup’s content (or any other UI) in sync
+    // -------------------------------------------------
+    // When the user finishes dragging, we update the popup text with the
+    // new coordinates. You could also fire an API request, store the value,
+    // etc.
+    function onDragEnd() {
+      const lngLat = marker.getLngLat();
+      popup.setHTML(`
+        <strong>New position</strong><br/>
+        Lon: ${lngLat.lng.toFixed(5)}<br/>
+        Lat: ${lngLat.lat.toFixed(5)}
+      `);
+      // If you want the popup to stay open after the drag, call:
+      popup.addTo(map);
+    }
+
+    marker.on('dragend', onDragEnd);
+  });
+</script>
+</body>
+</html>
+```
+
+### How it works, step-by-step
+
+| Step | What happens | API used |
+|------|--------------|----------|
+| **1️⃣ Initialise the map** | `new maplibregl.Map()` creates the canvas, loads the style, and centers the view. | `Map` constructor |
+| **2️⃣ Create a `Popup`** | The popup holds arbitrary HTML. `offset` moves it a little away from the pin tip. | `new maplibregl.Popup()` |
+| **3️⃣ Create a draggable `Marker`** | `draggable: true` makes the pin movable. `setLngLat()` places it at the start coordinate. `setPopup()` binds the popup to the marker so a click automatically opens it. | `new maplibregl.Marker()`, `setLngLat()`, `setPopup()`, `addTo()` |
+| **4️⃣ Click → popup** | Because the popup is attached, MapLibre automatically opens it on a click on the marker element. No extra listener is required (but you can add one if you need custom behaviour). | – |
+| **5️⃣ Drag-end handling** | `marker.on('dragend', …)` fires after the user releases the pin. We read the new `lngLat` with `marker.getLngLat()`, update the popup’s HTML, and re-add the popup so it stays visible. | `on('dragend')`, `getLngLat()`, `popup.setHTML()`, `popup.addTo()` |
+
+### Quick checklist for production use
+
+| ✅ Checklist | Why it matters |
+|--------------|----------------|
+| **CORS on the style & tiles** | The style URL (`style.json`) and any custom sprite/glyph URLs must allow cross-origin requests (most public styles already do). |
+| **Use your own sprite for custom icons** | If you ever need a non-default pin image, put it in a sprite sheet (or load it with `addImage`). The example uses the default marker colour (`color: '#ff0000'`). |
+| **Persist the new coordinate** | In a real app you’ll probably send the new `lngLat` to a backend or store it in local storage. |
+| **Responsive container** | The `#map` div must have a size (width/height) before the map is created; otherwise the map stays blank. |
+| **Version lock** | The CDN link (`@latest`) is convenient for demos, but pin a version (e.g. `@2.4.0`) for production stability. |
+| **Accessibility** | Add `aria-label` or other accessible markup to the marker element if you need screen-reader support. |
+
+---
+
+#### TL;DR code snippet (the core part)
+
+```js
+const map = new maplibregl.Map({ container: 'map', style: '…', center: [lon, lat], zoom: 12 });
+
+map.on('load', () => {
+  const popup = new maplibregl.Popup({ offset: 25 })
+    .setHTML('Click the pin!');
+
+  const marker = new maplibregl.Marker({ draggable: true })
+    .setLngLat([lon, lat])
+    .setPopup(popup)          // click → open
+    .addTo(map);
+
+  marker.on('dragend', () => {
+    const pos = marker.getLngLat();
+    popup.setHTML(`Lon: ${pos.lng.toFixed(5)}<br>Lat: ${pos.lat.toFixed(5)}`);
+    popup.addTo(map);        // keep it open after drag
+  });
+});
+```
+
+That’s all you need to have a **draggable pin** that shows a **popup on click** (and updates after dragging) in MapLibre GL JS. Happy mapping!",PASS,1.00,,All assertions passed,

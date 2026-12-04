@@ -1,0 +1,638 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green disappears in the trees, brown disappears on the dirt” into **icons that stay readable on any satellite / aerial image**.  
+All of the tricks are taken from the *MapLibre-Cartography* skill, so you can copy-paste the JSON snippets straight into your style or `setPaintProperty` calls.
+
+---
+
+## 1. Why the camouflage happens
+
+| What you see | Why it fails on imagery |
+|--------------|------------------------|
+| **Flat-filled PNG / SVG** (green, brown, etc.) | The icon’s hue is the same “chroma” that the photo already contains (green vegetation, brown soil). The photo’s **luminance** may be higher or lower, but the hue is identical → the eye can’t separate the two. |
+| **No edge treatment** | Without a halo or shadow the icon’s outline blends into the background. |
+| **No scaling** | Small icons have very little pixel area to “fight back” against a busy background. |
+
+The solution is to **add a contrasting edge that works on *both* bright and dark pixels** and, if possible, give the icon a tiny 3-D cue (shadow/contact-shadow) so the brain knows it sits on top of the photo.
+
+---
+
+## 2. Use **SDF sprites** so MapLibre can draw a halo (and a color tint) for you
+
+> **SDF = Signed Distance Field** – a special PNG where the alpha channel encodes distance from the shape edge.  
+> MapLibre can then draw a halo, change the fill colour, add a blur, etc., *without* having to bake those effects into the raster image.
+
+### 2.1. Convert your SVG/PNG to an SDF sprite
+
+1. **Export the icon as a single-color SVG** (no gradients, no drop-shadows).  
+2. Use a tool like **mapbox-sprite-generator** or **mapbox-sdf** (both open-source) to turn the SVG into an SDF PNG.  
+   ```bash
+   npx @mapbox/sprite-packer --sdf my-icon.svg my-icon.png
+   ```
+3. Add the resulting PNG to your sprite sheet (or keep it as a stand-alone image if you only have a few icons).
+
+### 2.2. Load the SDF image at runtime
+
+```js
+// fetch the PNG (or use a pre-built sprite sheet)
+fetch('icons/poi-sdf.png')
+  .then(r => r.blob())
+  .then(blob => createImageBitmap(blob))
+  .then(img => {
+    map.addImage('poi-sdf', img, { sdf: true });   // <-- crucial
+  });
+```
+
+> **Tip:** Keep a 2-pixel transparent padding around the icon in the PNG. The halo will be drawn *outside* the original shape, and without padding it gets clipped.
+
+---
+
+## 3. Paint properties that make the icon pop
+
+| Property | What it does | Recommended value for imagery |
+|----------|--------------|-------------------------------|
+| `icon-image` | Name of the SDF sprite | `""poi-sdf""` |
+| `icon-size` | Scale of the icon (pixel-size = `icon-size * sprite-pixel-size`) | `0.8–1.2` (adjust per zoom) |
+| `icon-allow-overlap` | Prevents MapLibre from hiding icons that collide | `true` (or `false` + `icon-ignore-placement` for selective overlap) |
+| `icon-color` | Tint of the icon (the SDF’s interior) | **Saturated earth tone** – e.g. `#ff8800` (amber) or `#d04c00` (terracotta). These hues are *outside* the typical green-brown range of most imagery, so they stand out on both bright and dark ground. |
+| `icon-halo-color` | Edge colour that surrounds the icon | **Dark semi-transparent**: `rgba(0,0,0,0.75)` (works on bright foliage, bright roofs, snow, etc.) |
+| `icon-halo-width` | Thickness of the halo (in pixels) | `1.2–1.8` – start with `1.5` and tweak. Wider halos increase contrast but add visual weight. |
+| `icon-halo-blur` | Softens the halo edge – useful on very high-resolution imagery | `0.5` (optional) |
+| `icon-translate` | Slight vertical offset to “anchor” the icon on the ground (helps with 3-D perception) | `[0, 2]` (2 px down) |
+| `icon-anchor` | Where the point geometry attaches to the icon | `""bottom""` (so the tip sits on the feature) |
+
+### Example layer definition
+
+```json
+{
+  ""id"": ""custom-poi-icons"",
+  ""type"": ""symbol"",
+  ""source"": ""my-poi"",
+  ""source-layer"": ""points"",
+  ""layout"": {
+    ""icon-image"": ""poi-sdf"",
+    ""icon-size"": [
+      ""interpolate"",
+      [""linear""],
+      [""zoom""],
+      10, 0.7,
+      14, 1.2
+    ],
+    ""icon-allow-overlap"": true,
+    ""icon-anchor"": ""bottom""
+  },
+  ""paint"": {
+    ""icon-color"": ""#ff8800"",                     // bright amber
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",       // dark halo
+    ""icon-halo-width"": 1.5,
+    ""icon-halo-blur"": 0.4
+  }
+}
+```
+
+> **Result:** The amber fill gives you a hue that is *rare* in natural imagery, while the dark halo guarantees a minimum contrast against any bright pixel (sunlit leaves, rooftops) *and* any dark pixel (shadows, water). The halo is semi-transparent so the icon still feels “on top of” the photo rather than a solid white ring.
+
+---
+
+## 4. Add a **contact-shadow** for extra figure-ground separation
+
+A halo alone works for most cases, but a tiny **ground-shadow ellipse** under the icon makes the brain treat the symbol as a physical object sitting on the map surface. This is especially helpful when the icon is large (≥ 24 px) or when you have many icons close together.
+
+### 4.1. Create a second SDF sprite that is just a blurred ellipse
+
+1. Draw a white circle (or ellipse) in an SVG, size ~ 1 × 0.4 of the final icon width.  
+2. Convert it to an SDF PNG (`contact-shadow.png`).  
+3. Load it as a separate image: `map.addImage('shadow-sdf', img, { sdf: true })`.
+
+### 4.2. Layer the shadow *under* the icon
+
+```json
+{
+  ""id"": ""custom-poi-shadow"",
+  ""type"": ""symbol"",
+  ""source"": ""my-poi"",
+  ""layout"": {
+    ""icon-image"": ""shadow-sdf"",
+    ""icon-size"": [
+      ""interpolate"",
+      [""linear""],
+      [""zoom""],
+      10, 0.8,
+      14, 1.4
+    ],
+    ""icon-allow-overlap"": true,
+    ""icon-anchor"": ""bottom"",
+    ""icon-translate"": [0, 4]          // push it a few pixels down
+  },
+  ""paint"": {
+    ""icon-color"": ""rgba(0,0,0,0.35)"", // dark, semi-transparent
+    ""icon-halo-width"": 0,
+    ""icon-opacity"": 0.6
+  }
+}
+```
+
+Place this layer **just before** the icon layer in the style’s `layers` array (shadow → icon). The shadow will be rendered first, then the halo-ed icon on top, giving a subtle “footprint” that anchors the symbol.
+
+---
+
+## 5. Keep the **layer order** right
+
+| Order (bottom → top) | Reason |
+|----------------------|--------|
+| 1️⃣ Raster imagery (satellite) | Base photo |
+| 2️⃣ Hillshade (optional) | Gives terrain depth |
+| 3️⃣ Terrain fills (land, water, parks) | Polygons |
+| 4️⃣ Road / line layers | Roads, boundaries |
+| 5️⃣ **Shadow layer** (`custom-poi-shadow`) | Under-icon anchor |
+| 6️⃣ **Icon layer** (`custom-poi-icons`) | Main symbol with halo |
+| 7️⃣ Symbol/label layers (basemap place-names) | Keep text on top of everything |
+| 8️⃣ Optional data-label layers | Your own POI labels, if any |
+
+If you inject your POI layers at runtime, **add them before the first existing `symbol` layer**:
+
+```js
+const firstSymbolId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+map.addLayer(poiShadowLayer, firstSymbolId);   // inserts just before labels
+map.addLayer(poiIconLayer,   firstSymbolId);
+```
+
+That guarantees your icons never cover the basemap’s street names, city labels, etc.
+
+---
+
+## 6. Test for **contrast & accessibility**
+
+1. **Grab a screenshot** of the map at a few typical zoom levels (10, 12, 14).  
+2. Use the **WebAIM Contrast Checker** (or any WCAG-compatible tool) to measure the *combined* contrast of **icon-color + halo** against the underlying pixel.  
+   - For a dark halo (`rgba(0,0,0,0.75)`) and amber fill (`#ff8800`), the effective colour is roughly `#b35c00` on a dark background and `#ffb84c` on a bright background – both exceed the 4.5:1 AA threshold.  
+3. Verify that the **shadow** does not push the icon’s visual weight beyond the “large-text” threshold (≥ 18 px bold or ≥ 14 px regular). Keep the final rendered size ≥ 10 px at the lowest zoom you intend to show the icon.
+
+If you need a **high-contrast fallback** for users with severe visual impairments, you can add a second “high-contrast” layer that switches `icon-color` to pure white (`#fff`) and `icon-halo-color` to pure black (`#000`) when a UI toggle is set. The same SDF sprite works for both.
+
+---
+
+## 7. Quick checklist (copy-paste into your docs)
+
+```
+[ ] Convert all point icons to **SDF** PNGs (2 px transparent padding).
+[ ] Load each SDF with `map.addImage(..., {sdf:true})`.
+[ ] Use a **saturated, non-green/brown hue** (amber, terracotta, teal) for `icon-color`.
+[ ] Add a **dark semi-transparent halo**:
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 1.5,
+    ""icon-halo-blur"": 0.4 (optional)
+[ ] (Optional) Add a **contact-shadow** layer underneath the icon.
+[ ] Insert the layers **before the first `symbol` layer** in the style.
+[ ] Test contrast with a WCAG tool; aim for ≥ 4.5:1 combined.
+[ ] Verify minimum icon size ≥ 10 px at the lowest zoom you display.
+```
+
+---
+
+## 8. Full example (single-source, two layers)
+
+```js
+// 1️⃣ Load SDF sprites
+Promise.all([
+  fetch('sprites/poi-sdf.png').then(r=>r.blob()).then(createImageBitmap),
+  fetch('sprites/shadow-sdf.png').then(r=>r.blob()).then(createImageBitmap)
+]).then(([iconImg, shadowImg]) => {
+  map.addImage('poi-sdf',   iconImg,   {sdf:true});
+  map.addImage('shadow-sdf',shadowImg,{sdf:true});
+
+  // 2️⃣ Add shadow layer
+  map.addLayer({
+    id: 'poi-shadow',
+    type: 'symbol',
+    source: 'my-poi',
+    layout: {
+      'icon-image': 'shadow-sdf',
+      'icon-size': ['interpolate', ['linear'], ['zoom'], 10, 0.8, 14, 1.4],
+      'icon-allow-overlap': true,
+      'icon-anchor': 'bottom',
+      'icon-translate': [0, 4]
+    },
+    paint: {
+      'icon-color': 'rgba(0,0,0,0.35)',
+      'icon-opacity': 0.6
+    }
+  }, firstSymbolId);   // insert before labels
+
+  // 3️⃣ Add main icon layer
+  map.addLayer({
+    id: 'poi-icon',
+    type: 'symbol',
+    source: 'my-poi',
+    layout: {
+      'icon-image': 'poi-sdf',
+      'icon-size': ['interpolate', ['linear'], ['zoom'], 10, 0.7, 14, 1.2],
+      'icon-allow-overlap': true,
+      'icon-anchor': 'bottom'
+    },
+    paint: {
+      'icon-color': '#ff8800',                     // bright amber
+      'icon-halo-color': 'rgba(0,0,0,0.75)',       // dark halo
+      'icon-halo-width': 1.5,
+      'icon-halo-blur': 0.4
+    }
+  }, firstSymbolId);
+});
+```
+
+Now your POI symbols stay visible **whether they sit over a sun-lit cornfield, a dark pine forest, a concrete roof, or a snow-covered mountain**.
+
+---
+
+### TL;DR
+
+1. **Make the icon an SDF sprite** (so MapLibre can draw a halo).  
+2. **Tint the interior with a saturated hue that isn’t common in imagery** (amber, terracotta, teal).  
+3. **Add a dark semi-transparent halo** (`rgba(0,0,0,0.75)`, width ≈ 1.5 px).  
+4. (Optional) **Add a tiny contact-shadow** underneath the icon.  
+5. **Insert the layers before the first symbol layer** so you don’t cover basemap labels.  
+6. **Check WCAG contrast** for the combined icon + halo; aim for ≥ 4.5:1.  
+
+Follow those steps and your custom point icons will be legible on any satellite or aerial basemap, no matter how busy the background. Happy mapping!",PASS,1.00,,All assertions passed,
+anti-pattern — reducing road opacity to calm bright roads on imagery,skills/maplibre-cartography/SKILL.md,I dropped my OSM Bright vector road layers on top of satellite imagery and the bright orange/yellow roads look garish and dominate the map. My instinct is to lower their opacity so the imagery shows through. Is that the right fix?,"### Short answer  
+**No – lowering the road opacity is the wrong fix.**  
+A semi-transparent orange/yellow line will let the busy photographic background bleed through, making the road look “washed-out” and still competing with the imagery for visual weight. The cartographic-correct solution is to **re-palette the roads** (desaturate, mute, keep them opaque) and let the **width hierarchy** do the work of distinguishing road classes.
+
+Below is a step-by-step guide that follows the **MapLibre-Cartography** best-practice rules for styling vector roads on top of satellite/aerial imagery.
+
+---
+
+## 1. Why opacity hurts legibility on imagery
+
+| Problem | What happens when you set `line-opacity < 1` |
+|---------|----------------------------------------------|
+| **Contrast loss** | The road colour is blended with whatever texture lies underneath (soil, roofs, water). The resulting hue can be unpredictable and often falls below the WCAG 2.1 AA contrast ratio. |
+| **Visual hierarchy collapse** | Width already tells the viewer “this is a motorway vs. a residential street”. Adding transparency makes a thin major road look lighter than a thick minor road, confusing the hierarchy. |
+| **Background bleed** | Dark forest, bright fields, or reflective water will “show through” the road, making it look patchy or flickering as you pan/zoom. |
+| **Accessibility** | Semi-transparent lines are harder for low-vision users and for screen-reader-generated descriptions (they can’t reliably tell which feature is on top). |
+
+**Conclusion:** Keep roads **fully opaque** and solve the “garish” problem by changing **hue, saturation, and value**, not by making them see-through.
+
+---
+
+## 2. The proper road-over-imagery palette
+
+| Road class | Recommended colour (hex) | Why it works |
+|------------|--------------------------|--------------|
+| **Motorway / freeway** | `#4a4a4a` (mid-grey) | Dark enough to stand out against bright fields, yet not a saturated hue that fights the photo. |
+| **Trunk / primary** | `#5e5e5e` (slightly lighter grey) | Keeps the hierarchy (darker → lighter) while staying neutral. |
+| **Secondary** | `#777777` (light-grey) | Still visible on most terrain, but less visual weight. |
+| **Tertiary / residential** | `#8c8c8c` (very light grey) | Thin lines stay readable without overwhelming the background. |
+| **Service / footway** | `#b0b0b0` (pale grey) | Often drawn at 1 px; a light grey keeps it from looking like a “sticker”. |
+| **Rail** | `#6b6b6b` (steel-grey) with a dash pattern | Distinguishes from roads while staying in the same neutral family. |
+
+*Tip:* If you need a **semantic colour** (e.g., bike lanes, bus-only lanes), use a **muted hue** (e.g., `#6c9e8b` for bike, `#c08c5a` for bus) **with a dark halo** (see §4) rather than a bright orange.
+
+---
+
+## 3. Keep the roads **opaque** and use **casing** for separation
+
+```json
+{
+  ""id"": ""road-motorway"",
+  ""type"": ""line"",
+  ""source"": ""osm"",
+  ""source-layer"": ""transportation"",
+  ""filter"": [""=="", ""class"", ""motorway""],
+  ""layout"": {
+    ""line-cap"": ""round"",
+    ""line-join"": ""round""
+  },
+  ""paint"": {
+    // Fill (the visible road surface)
+    ""line-color"": ""#4a4a4a"",
+    ""line-width"": [
+      ""interpolate"", [""linear""], [""zoom""],
+      5, 0.5,
+      10, 2,
+      14, 6,
+      18, 12
+    ],
+    ""line-opacity"": 1,
+
+    // Casing – a darker edge that defines the road shape
+    ""line-outline-color"": ""#2e2e2e"",
+    ""line-outline-width"": [
+      ""interpolate"", [""linear""], [""zoom""],
+      5, 0,
+      10, 0.5,
+      14, 1,
+      18, 2
+    ]
+  }
+}
+```
+
+*Why this works*
+
+1. **Opaque fill** (`line-opacity: 1`) guarantees a constant contrast ratio.
+2. **Casing (`line-outline-color`)** is darker than the fill, giving the road a “border” that separates it from the imagery without a harsh black outline.
+3. **Width ramps** keep the visual hierarchy; you don’t need bright colours to differentiate classes.
+
+---
+
+## 4. Add a **dark halo** for any coloured (non-grey) symbols or labels that sit on top of the roads
+
+If you keep a few coloured road types (e.g., bike lanes), make them **SDF sprites** or **SDF line symbols** and give them a halo:
+
+```json
+{
+  ""id"": ""bike-lane"",
+  ""type"": ""line"",
+  ""source"": ""osm"",
+  ""source-layer"": ""transportation"",
+  ""filter"": [""=="", ""class"", ""bike""],
+  ""paint"": {
+    ""line-color"": ""#6c9e8b"",
+    ""line-width"": 2,
+    ""line-opacity"": 1,
+    ""line-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""line-halo-width"": 1.2
+  }
+}
+```
+
+The halo works exactly like a label halo: it separates the coloured line from any bright background (soil, rooftops) while keeping the line fully opaque.
+
+---
+
+## 5. Adjust **brightness by zoom** (optional but recommended)
+
+At low zooms only a few major roads appear; a dark casing can dominate the map. Lighten the casing as you zoom in so the road fill becomes the visual focus.
+
+```json
+{
+  ""line-outline-color"": [
+    ""interpolate"",
+    [""linear""],
+    [""zoom""],
+    5, ""#2e2e2e"",   // very dark at far zoom
+    10, ""#3c3c3c"",
+    14, ""#4a4a4a"",  // matches fill at close zoom
+    18, ""#5e5e5e""
+  ]
+}
+```
+
+---
+
+## 6. Layer ordering – make sure roads stay **under** labels
+
+```js
+// 1️⃣ Insert your road layers before the first symbol layer
+const firstSymbolId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+
+// Add a road layer (example)
+map.addLayer(roadMotorwayLayer, firstSymbolId);
+
+// 2️⃣ Add your own point/label layers *after* the basemap’s label layers
+map.addLayer(myPoiLayer); // will appear on top of both roads and basemap labels
+```
+
+If you accidentally add the road layers **after** the basemap’s symbol layers, the roads will cover the labels, which is the most common mistake when mixing vector data with satellite imagery.
+
+---
+
+## 7. Accessibility check
+
+1. **Contrast** – Use a tool (WebAIM, Stark, or the built-in MapLibre style validator) to verify that the **combined colour of road + halo** meets WCAG 2.1 AA (≥ 4.5:1 for normal text, but for non-text elements a similar contrast is recommended).  
+   - Example: `#4a4a4a` on a typical bright-field background (`#e0e0e0`) gives ~5.2:1 contrast.  
+   - The dark halo (`rgba(0,0,0,0.75)`) adds extra contrast for any coloured road.
+
+2. **Do not rely on colour alone** – The width hierarchy already provides a non-colour cue. If you need to highlight a special class (e.g., emergency routes), add a **pattern** (`line-dasharray`) or a **different line-cap** (`square`) in addition to colour.
+
+3. **Minimum size** – Keep the smallest road width at **≥ 1 px** at the lowest zoom where it appears. Anything thinner becomes invisible on high-resolution retina screens.
+
+---
+
+## 8. Quick “copy-paste” starter style (full example)
+
+```json
+{
+  ""version"": 8,
+  ""sources"": {
+    ""osm"": {
+      ""type"": ""vector"",
+      ""url"": ""https://{your-host}/tiles/osm.json""
+    },
+    ""sat"": {
+      ""type"": ""raster"",
+      ""tiles"": [""https://{your-host}/satellite/{z}/{x}/{y}.jpg""],
+      ""tileSize"": 256
+    }
+  },
+  ""layers"": [
+    { ""id"": ""background"", ""type"": ""background"", ""paint"": { ""background-color"": ""#ffffff"" } },
+
+    // 1️⃣ Satellite imagery (bottom)
+    { ""id"": ""satellite"", ""type"": ""raster"", ""source"": ""sat"" },
+
+    // 2️⃣ Terrain / hillshade (optional) – place here if you have it
+
+    // 3️⃣ Landcover polygons (water, parks, land)
+    // … (omitted for brevity)
+
+    // 4️⃣ Roads – **insert before first symbol layer**
+    {
+      ""id"": ""road-motorway"",
+      ""type"": ""line"",
+      ""source"": ""osm"",
+      ""source-layer"": ""transportation"",
+      ""filter"": [""=="", ""class"", ""motorway""],
+      ""layout"": { ""line-cap"": ""round"", ""line-join"": ""round"" },
+      ""paint"": {
+        ""line-color"": ""#4a4a4a"",
+        ""line-width"": [""interpolate"", [""linear""], [""zoom""], 5, 0.5, 10, 2, 14, 6, 18, 12],
+        ""line-outline-color"": [
+          ""interpolate"",
+          [""linear""],
+          [""zoom""],
+          5, ""#2e2e2e"",
+          10, ""#3c3c3c"",
+          14, ""#4a4a4a"",
+          18, ""#5e5e5e""
+        ],
+        ""line-outline-width"": [""interpolate"", [""linear""], [""zoom""], 5, 0, 10, 0.5, 14, 1, 18, 2]
+      }
+    },
+    {
+      ""id"": ""road-primary"",
+      ""type"": ""line"",
+      ""source"": ""osm"",
+      ""source-layer"": ""transportation"",
+      ""filter"": [""=="", ""class"", ""primary""],
+      ""layout"": { ""line-cap"": ""round"", ""line-join"": ""round"" },
+      ""paint"": {
+        ""line-color"": ""#5e5e5e"",
+        ""line-width"": [""interpolate"", [""linear""], [""zoom""], 5, 0.4, 10, 1.5, 14, 4, 18, 8],
+        ""line-outline-color"": ""#2e2e2e"",
+        ""line-outline-width"": 0.5
+      }
+    },
+    // … add secondary, tertiary, etc. following the same pattern
+
+    // 5️⃣ Basemap label layers (symbol) – they will automatically sit on top
+    // (you can keep the original OSM Bright label layers unchanged)
+
+    // 6️⃣ Your own data layers (optional) – add after the basemap symbols if you want them on top
+  ]
+}
+```
+
+Copy the snippet, replace the source URLs, and you’ll instantly see:
+
+* muted, **opaque** roads that respect the imagery’s visual weight,  
+* a clear width-based hierarchy,  
+* labels that stay readable because they sit above the roads, and  
+* WCAG-compatible contrast.
+
+---
+
+## 9. TL;DR checklist
+
+| ✅ | Action |
+|----|--------|
+| **Desaturate** the road colours to neutral greys (or muted hues). |
+| **Keep `line-opacity: 1`** – never rely on transparency to “tone down” a road. |
+| **Use a darker casing** (`line-outline-color`) to separate the road from the photo. |
+| **Drive hierarchy with width**, not hue. |
+| **Add a dark halo** if you must keep a coloured line (bike lanes, bus lanes). |
+| **Insert road layers before the first symbol layer** so basemap labels stay on top. |
+| **Check contrast** (road + halo vs. typical imagery background) → ≥ 4.5:1. |
+| **Maintain a minimum width of 1 px** at the lowest zoom where the road appears. |
+
+Follow these steps and the roads will blend naturally with the satellite background, preserving both **legibility** and **visual harmony** without the “garish” orange/yellow that prompted the original question. Happy styling!",PASS,1.00,,All assertions passed,
+negative — out-of-scope question about map camera animation,skills/maplibre-cartography/SKILL.md,How do I smoothly fly the camera to a new location in MapLibre GL JS after the user clicks a button?,"Below is a **complete, copy-and-paste ready** example that shows how to:
+
+1. Add a button to the page (or use any existing UI element).  
+2. Listen for the click event.  
+3. Call **`map.flyTo()`** with a smooth easing curve, a custom duration, and optional bearing / pitch changes.  
+4. Keep the map’s style (labels, symbols, etc.) intact while the camera moves.
+
+```html
+<!DOCTYPE html>
+<html lang=""en"">
+<head>
+  <meta charset=""UTF-8"">
+  <title>MapLibre – smooth flyTo on button click</title>
+  <style>
+    body, html { margin:0; height:100%; }
+    #map { position:absolute; top:0; bottom:0; width:100%; }
+    /* Simple button styling – keep it accessible */
+    #flyBtn {
+      position: absolute;
+      top: 10px; left: 10px;
+      padding: 0.5rem 1rem;
+      background: rgba(255,255,255,0.9);
+      border: 1px solid #777;
+      border-radius: 4px;
+      cursor: pointer;
+      font-family: system-ui, sans-serif;
+    }
+    #flyBtn:focus { outline: 2px solid #0066ff; }
+  </style>
+
+  <!-- MapLibre GL JS (use the latest version you have) -->
+  <script src=""https://unpkg.com/maplibre-gl@4.4.0/dist/maplibre-gl.js""></script>
+  <link href=""https://unpkg.com/maplibre-gl@4.4.0/dist/maplibre-gl.css"" rel=""stylesheet""/>
+</head>
+
+<body>
+<div id=""map""></div>
+<button id=""flyBtn"">Fly to San Francisco</button>
+
+<script>
+  // -------------------------------------------------
+  // 1️⃣ Initialise the map (replace the source URLs with yours)
+  // -------------------------------------------------
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://demotiles.maplibre.org/style.json', // any vector or raster style
+    center: [-122.447303, 37.753574], // start somewhere else (e.g. Portland)
+    zoom: 5,
+    pitch: 0,
+    bearing: 0,
+    // If you are using satellite imagery, remember the halo rules from the
+    // maplibre-cartography skill (white text + dark semi-transparent halo).
+  });
+
+  // -------------------------------------------------
+  // 2️⃣ Define the target camera position
+  // -------------------------------------------------
+  const target = {
+    // Longitude, latitude (San Francisco Bay Area)
+    center: [-122.4194, 37.7749],
+
+    // Zoom level – 12 is a good “city-scale” view
+    zoom: 12,
+
+    // Optional: tilt the map a little for depth
+    pitch: 45,
+
+    // Optional: rotate so north points slightly off-screen (adds visual interest)
+    bearing: -30,
+
+    // Duration in ms – 2000 ms = 2 seconds (feel free to tweak)
+    duration: 2000,
+
+    // Easing function – MapLibre ships with a few built-ins.
+    // `easeOut` feels natural: start fast, finish gently.
+    easing: t => 1 - Math.pow(1 - t, 3)   // cubic ease-out
+  };
+
+  // -------------------------------------------------
+  // 3️⃣ Wire the button click → flyTo
+  // -------------------------------------------------
+  const btn = document.getElementById('flyBtn');
+  btn.addEventListener('click', () => {
+    // Disable the button while the animation runs (prevents double-click)
+    btn.disabled = true;
+    btn.textContent = 'Flying…';
+
+    // `flyTo` returns a Promise-like `Map#once('moveend')` event.
+    map.flyTo(target);
+
+    // Re-enable the button when the animation finishes
+    map.once('moveend', () => {
+      btn.disabled = false;
+      btn.textContent = 'Fly to San Francisco';
+    });
+  });
+
+  // -------------------------------------------------
+  // 4️⃣ (Optional) Keep UI accessible while the map moves
+  // -------------------------------------------------
+  // - The button is focusable and has a visible focus ring.
+  // - The text on the button updates to give screen-reader users a cue.
+  // - If you need to announce the new view, you can fire a custom
+  //   ARIA live region update here.
+</script>
+</body>
+</html>
+```
+
+### Why this works well (cartographic & accessibility notes)
+
+| Aspect | What the code does | Cartographic best-practice reference |
+|--------|-------------------|--------------------------------------|
+| **Smooth easing** | `easing: t => 1-Math.pow(1-t,3)` (cubic ease-out) gives a natural “slow-down” at the end of the flight. | The *MapLibre Cartography* skill recommends using a gentle easing curve for a pleasant visual experience. |
+| **Duration** | `duration: 2000` (2 s) is long enough for the eye to follow the motion but short enough to keep the UI responsive. | No hard rule, but a 1-3 s window is typical for interactive fly-to. |
+| **Pitch & bearing** | Adding `pitch:45` and `bearing:-30` gives depth and a slight “tilt-shift” that helps users orient themselves on imagery basemaps. | When overlaying vector data on satellite imagery, a modest pitch improves figure-ground separation. |
+| **Button accessibility** | Focusable, visible focus ring, disabled state, and live-text updates. | WCAG 2.1 AA – ensure interactive controls are keyboard-operable and give status feedback. |
+| **Label readability on imagery** | If you later switch the style to a satellite basemap, remember the halo rule: `text-color: ""#ffffff""` + `text-halo-color: ""rgba(0,0,0,0.75)""`. | Directly from the *maplibre-cartography* skill. |
+| **Layer ordering** | The example uses the default style; if you inject custom data layers, add them **before the first symbol layer** so they don’t cover existing labels. | See the “Style Layer Ordering” section of the skill. |
+
+---
+
+#### Tweaking the flight
+
+- **Fly faster or slower** – change `duration` (e.g., `1000` for 1 s, `4000` for 4 s).  
+- **Different easing** – MapLibre ships with `maplibregl.easeLinear`, `maplibregl.easeCubicInOut`, etc., or you can supply any function that maps `[0,1] → [0,1]`.  
+- **Fly to a bounding box** – use `map.fitBounds([[west, south], [east, north]], {padding: 40, duration: 1500});` instead of `flyTo`.  
+- **Cancel an in-progress flight** – call `map.stop();` before issuing a new `flyTo`.  
+
+That’s it! Clicking the button now animates the camera smoothly to the new location while respecting cartographic legibility and accessibility guidelines. Happy mapping!",PASS,1.00,,All assertions passed,
