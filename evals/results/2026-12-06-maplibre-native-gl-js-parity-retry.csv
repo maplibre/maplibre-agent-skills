@@ -1,0 +1,465 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+explicit — color-relief exists on MapLibre Native,skills/maplibre-native-gl-js-parity/SKILL.md,"Android, MapLibre Native (Kotlin). I have Terrarium-encoded DEM tiles and I want elevation-banded color under my vector layers — green lowlands through brown to white peaks, with the breakpoints in the style so our cartographer can tune them. Can I do that in a MapLibre Android app, or do I have to pre-render colored raster tiles and ship those instead?
+","**Short answer:**  
+Yes – you can colour-code a Terrarium-encoded DEM *directly* in a MapLibre Android app, but you have to expose the DEM to MapLibre as a **raster-dem source** that returns **Mapbox-terrain-RGB** (or a custom source that decodes Terrarium on-the-fly). Once the source is in a format MapLibre understands you can add a **`color-relief`** layer and drive the colour ramp with the built-in `[""elevation""]` expression. No pre-rendered coloured raster tiles are required.
+
+Below is a step-by-step guide that covers:
+
+1. **What MapLibre expects from a DEM source**  
+2. **How to feed Terrarium tiles to MapLibre** (two practical options)  
+3. **Adding the `color-relief` layer** – the exact style JSON and the Kotlin API equivalent.  
+4. **Gotchas & version requirements** (you need at least `android-v13.0.0` for `color-relief` and `android-v13.7.1` if you want to use `interpolate-hcl`/`interpolate-lab` in the ramp).  
+5. **When you would fall back to pre-rendered coloured rasters**.
+
+---
+
+## 1️⃣ What MapLibre Native actually needs
+
+| Feature | GL JS | MapLibre Native (Android) |
+|---------|------|---------------------------|
+| **DEM source type** | `raster-dem` (any raster source that can be interpreted as elevation) | Same – but the raster data **must be in Mapbox-terrain-RGB** (8-bit per channel, 0-255, encoding `elevation = (R*256*256 + G*256 + B)/10 – 10000`). |
+| **Colour-by-elevation layer** | `color-relief` (GL JS 5.6+) | `ColorReliefLayer` – added in `android-v13.0.0`. |
+| **Expression to read elevation** | `[""elevation""]` (no arguments) | Identical – works on Android from the same version. |
+| **Supported colour-ramps** | Any `interpolate` (linear, exponential, *and* `interpolate-hcl`/`interpolate-lab` from v13.7.1) | Same, but only the plain `interpolate` works before v13.7.1. |
+
+> **Bottom line:** MapLibre does **not** understand the *Terrarium* encoding (`elevation = (R*256 + G + B/256) – 32768`). You must either (a) serve the tiles already converted to terrain-RGB, **or** (b) intercept the tile request and convert the bytes yourself before they reach the renderer.
+
+---
+
+## 2️⃣ Feeding Terrarium tiles to MapLibre
+
+### Option A – Convert on the server (recommended)
+
+1. **Add a conversion step** in your tile-generation pipeline (e.g. GDAL, `gdal_translate -of PNG -scale` or a small Node/Python script) that reads the Terrarium PNG and writes a terrain-RGB PNG.  
+2. Host the converted tiles under a normal `https://…/z/x/y.png` URL.  
+3. Use a regular `RasterDemSource` in the style:
+
+```json
+{
+  ""id"": ""dem"",
+  ""type"": ""raster-dem"",
+  ""url"": ""https://my.tileserver.org/terrarium-rgb/{z}/{x}/{y}.png"",
+  ""tileSize"": 256,
+  ""maxzoom"": 14
+}
+```
+
+*Pros*: No extra code in the app, works on every MapLibre version that supports `color-relief`.  
+*Cons*: Requires a build-time conversion step and extra storage.
+
+### Option B – Convert **on-the-fly** inside the Android app
+
+If you cannot change the server (e.g. the DEM tiles are delivered by a third-party that only offers Terrarium), you can intercept the HTTP request, decode the Terrarium PNG, re-encode it as terrain-RGB **in memory**, and hand the bytes back to MapLibre.
+
+#### 2.1. Set up a custom `HttpRequest` (available since `android-v11.0.0`)
+
+```kotlin
+import org.maplibre.android.MapLibre
+import org.maplibre.android.ModuleProvider
+import org.maplibre.android.http.HttpRequest
+import org.maplibre.android.http.HttpResponder
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import android.graphics.BitmapFactory
+import android.graphics.Bitmap
+import java.io.ByteArrayOutputStream
+
+class TerrariumToTerrainRgbRequest(
+    private val stock: HttpRequest
+) : HttpRequest {
+    override fun executeRequest(
+        responder: HttpResponder,
+        nativePtr: Long,
+        resourceUrl: String,
+        dataRange: String?,
+        etag: String?,
+        modified: String?,
+        offlineUsage: Boolean
+    ) {
+        // Let everything else go through the stock implementation
+        if (!resourceUrl.endsWith("".png"") || !resourceUrl.contains(""/terrarium/"")) {
+            return stock.executeRequest(
+                responder, nativePtr, resourceUrl,
+                dataRange, etag, modified, offlineUsage
+            )
+        }
+
+        // 1️⃣ Pull the original Terrarium PNG
+        val client = OkHttpClient()
+        val request = Request.Builder().url(resourceUrl).build()
+        val response = client.newCall(request).execute()
+        if (!response.isSuccessful) {
+            responder.handleFailure(HttpRequest.CONNECTION_ERROR, ""Terrarium fetch failed"")
+            return
+        }
+        val terrariumBytes = response.body?.bytes() ?: run {
+            responder.handleFailure(HttpRequest.CONNECTION_ERROR, ""Empty body"")
+            return
+        }
+
+        // 2️⃣ Decode Terrarium → elevation (float metres)
+        val bitmap = BitmapFactory.decodeByteArray(terrariumBytes, 0, terrariumBytes.size)
+        val width = bitmap.width
+        val height = bitmap.height
+        val terrainRgb = ByteArray(width * height * 3)
+
+        var idx = 0
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val pixel = bitmap.getPixel(x, y)
+                // Terrarium: R = (elev + 32768) / 256, G = ((elev + 32768) % 256), B = 0
+                // Reverse to get elevation in metres:
+                val r = (pixel shr 16) and 0xFF
+                val g = (pixel shr 8) and 0xFF
+                val elevation = ((r * 256) + g) - 32768 // metres
+
+                // Encode to Mapbox terrain-RGB:
+                val terrainVal = ((elevation + 10000) * 10).toInt()
+                val tr = (terrainVal shr 16) and 0xFF
+                val tg = (terrainVal shr 8) and 0xFF
+                val tb = terrainVal and 0xFF
+
+                terrainRgb[idx++] = tr.toByte()
+                terrainRgb[idx++] = tg.toByte()
+                terrainRgb[idx++] = tb.toByte()
+            }
+        }
+
+        // 3️⃣ Hand the terrain-RGB bytes back to MapLibre
+        responder.onResponse(
+            200,               // HTTP status
+            null,              // etag
+            null,              // lastModified
+            null,              // cacheControl
+            null,              // expires
+            null,              // retryAfter
+            null,              // xRateLimitReset
+            terrainRgb
+        )
+    }
+
+    override fun cancelRequest() = stock.cancelRequest()
+}
+```
+
+#### 2.2. Register the custom request handler **once**, before any `MapView` is created:
+
+```kotlin
+val stockProvider = MapLibre.getModuleProvider()
+MapLibre.setModuleProvider(object : ModuleProvider by stockProvider {
+    override fun createHttpRequest(): HttpRequest = TerrariumToTerrainRgbRequest(stockProvider.createHttpRequest())
+})
+```
+
+> **Why this works:**  
+> *MapLibre* asks the `HttpRequest` for **every** resource (style, sprites, glyphs, tiles). By checking the URL pattern you can decide which tiles need conversion. The response you give (`terrainRgb`) is exactly what the native raster-dem decoder expects, so the rest of the pipeline (including `color-relief`) sees correct elevation values.
+
+#### 2.3. Alternative: `CustomVectorSource` / `CustomRasterSource`
+
+If you prefer not to touch the HTTP stack, you can also use a `CustomRasterSource` (added in `android-v13.5.0`) that hands raw bytes to the renderer. The code is similar, but you lose the automatic caching that the built-in HTTP stack provides. The `HttpRequest` approach is usually simpler and works with the existing cache.
+
+---
+
+## 3️⃣ Adding the **color-relief** layer
+
+### 3.1. Style JSON (the part you can hand to the map)
+
+```json
+{
+  ""version"": 8,
+  ""sources"": {
+    ""dem"": {
+      ""type"": ""raster-dem"",
+      ""url"": ""https://my.tileserver.org/terrarium-rgb/{z}/{x}/{y}.png"",
+      ""tileSize"": 256,
+      ""maxzoom"": 14
+    },
+    ""roads"": {
+      ""type"": ""vector"",
+      ""url"": ""https://my.tileserver.org/roads/{z}/{x}/{y}.pbf""
+    }
+  },
+
+  ""layers"": [
+    {
+      ""id"": ""relief"",
+      ""type"": ""color-relief"",
+      ""source"": ""dem"",
+      ""paint"": {
+        ""color-relief-color"": [
+          ""interpolate"",
+          [""linear""],
+          [""elevation""],
+          0,    ""#2e8b57"",   // lowland – dark green
+          500,  ""#6b8e23"",   // gentle hills – olive
+          1500, ""#8b5a2b"",   // mid-range – brown
+          2500, ""#cd853f"",   // higher – peru
+          3500, ""#fff8dc"",   // near-summit – cornsilk
+          4500, ""#ffffff""    // peaks – white
+        ]
+      }
+    },
+
+    // Your vector layers go *above* the relief layer so they are shaded
+    {
+      ""id"": ""roads-line"",
+      ""type"": ""line"",
+      ""source"": ""roads"",
+      ""source-layer"": ""road"",
+      ""paint"": {
+        ""line-color"": ""#ffffff"",
+        ""line-width"": 2
+      }
+    }
+  ]
+}
+```
+
+*The cartographer can edit the numbers (`0, 500, 1500 …`) and the hex colours without touching any code.*
+
+### 3.2. Kotlin API equivalent (if you prefer to build the style programmatically)
+
+```kotlin
+val style = mapboxMap.getStyle { style ->
+
+    // 1️⃣ Add the DEM source (same URL you used in the JSON)
+    val demSource = RasterDemSource(
+        ""dem"",
+        ""https://my.tileserver.org/terrarium-rgb/{z}/{x}/{y}.png""
+    )
+    style.addSource(demSource)
+
+    // 2️⃣ Add the colour-relief layer
+    val reliefLayer = ColorReliefLayer(""relief"", ""dem"").withProperties(
+        PropertyFactory.colorReliefColor(
+            Expression.raw(
+                """"""[""interpolate"", [""linear""], [""elevation""],
+                    0,   ""#2e8b57"",
+                    500, ""#6b8e23"",
+                    1500,""#8b5a2b"",
+                    2500,""#cd853f"",
+                    3500,""#fff8dc"",
+                    4500,""#ffffff""]""""""
+            )
+        )
+    )
+    style.addLayerBelow(reliefLayer, ""road-label"") // or any layer you want it under
+
+    // 3️⃣ Add your vector source & layers as usual …
+}
+```
+
+> **Note on expressions:**  
+> If you are on a release **earlier than `android-v13.7.1`**, the `interpolate-hcl`/`interpolate-lab` variants are not available, but the plain `interpolate` works fine. If you need a perceptually-uniform ramp you can approximate it with more stops, or upgrade to the newer release.
+
+---
+
+## 4️⃣ Version checklist & gotchas
+
+| Feature | Minimum Android version | What you must verify |
+|---------|------------------------|----------------------|
+| `RasterDemSource` (terrain-RGB) | **v11.0.0** (basic raster-dem support) | Works with any raster source that returns 8-bit PNG/JPEG. |
+| `ColorReliefLayer` | **v13.0.0** | This is the first release that ships the `color-relief` layer. |
+| `interpolate-hcl` / `interpolate",PASS,1.00,,All assertions passed,
+explicit — color-relief exists on MapLibre Native,skills/maplibre-native-gl-js-parity/SKILL.md,"Android, MapLibre Native (Kotlin). I have Terrarium-encoded DEM tiles and I want elevation-banded color under my vector layers — green lowlands through brown to white peaks, with the breakpoints in the style so our cartographer can tune them. Can I do that in a MapLibre Android app, or do I have to pre-render colored raster tiles and ship those instead?
+","**Short answer:**  
+Yes – you can colour-code a Terrarium-encoded DEM directly in a MapLibre Android app.  
+Use a **`raster-dem` source** (with `""encoding"": ""terrarium""`), then add a **`color-relief` layer** that reads the DEM values with the built-in `[""elevation""]` expression and maps them to the colours you want.  
+
+The only things you have to watch are:
+
+| What you want | How to do it in MapLibre Android | When it works |
+|---------------|-----------------------------------|---------------|
+| Terrarium-encoded DEM tiles (e.g. `https://…/dem/{z}/{x}/{y}.png`) | ```json { ""type"":""raster-dem"", ""url"":""https://…/dem/{z}/{x}/{y}.png"", ""encoding"":""terrarium"", ""tileSize"":256 }``` | Android v13.0.0 + (released 2025-09) |
+| Elevation-banded colour (green → brown → white) | Add a **`color-relief`** layer that uses `color-relief-color` with an `interpolate` (or `interpolate-hcl`/`interpolate-lab` if you are on v13.7.1 +). | Android v13.0.0 + |
+| Keep the colour ramp editable by the cartographer | Put the ramp in the style JSON (or load it from a remote JSON) – the cartographer can edit the numbers/colours without touching code. | Any supported release |
+
+Below is a complete, copy-and-paste-ready example that you can drop into a **style JSON** and then load with `MapView.getMapAsync { map -> map.setStyle(styleJson) }`. The same thing can be built programmatically with the Kotlin DSL if you prefer.
+
+---
+
+## 1️⃣  Style JSON – the easiest way
+
+```json
+{
+  ""version"": 8,
+  ""sources"": {
+    ""dem"": {
+      ""type"": ""raster-dem"",
+      ""url"": ""https://example.com/terrarium/{z}/{x}/{y}.png"",
+      ""tileSize"": 256,
+      ""encoding"": ""terrarium""
+    },
+
+    ""roads"": {
+      ""type"": ""vector"",
+      ""url"": ""https://example.com/tiles/roads/{z}/{x}/{y}.pbf""
+    }
+  },
+
+  ""layers"": [
+    /* 1️⃣  The colour-relief layer – draws the coloured elevation */
+    {
+      ""id"": ""relief"",
+      ""type"": ""color-relief"",
+      ""source"": ""dem"",
+      ""paint"": {
+        /* The ramp – edit these numbers/colours to tune the map */
+        ""color-relief-color"": [
+          ""interpolate"",
+          [""linear""],               // change to [""interpolate-hcl""] or [""interpolate-lab""] on v13.7.1+
+          [""elevation""],            // DEM value in metres (decoded from Terrarium)
+          0,   ""#2e8b57"",           // lowlands – dark sea-green
+          500, ""#6b8e23"",           // gentle hills – olive-drab
+          1500,""#8b5a2b"",           // mid-range – brown
+          2500,""#d2b48c"",           // highlands – tan
+          3500,""#ffffff""            // peaks – white
+        ]
+      }
+    },
+
+    /* 2️⃣  Your normal vector layers – they sit *above* the colour-relief */
+    {
+      ""id"": ""roads-fill"",
+      ""type"": ""line"",
+      ""source"": ""roads"",
+      ""source-layer"": ""road"",
+      ""paint"": {
+        ""line-color"": ""#000000"",
+        ""line-width"": 2
+      }
+    }
+  ]
+}
+```
+
+**What’s happening?**
+
+* `raster-dem` with `""encoding"":""terrarium""` tells the native renderer to decode the Terrarium PNG tiles (the same algorithm GL JS uses).  
+* The `color-relief` layer reads the decoded elevation with the special expression `[""elevation""]`.  
+* The `interpolate` expression maps elevation → colour. The cartographer can change the break-points (`0, 500, 1500 …`) or the colour strings without touching any Kotlin code.  
+
+> **Note:** If you are on Android v13.7.1 or newer you can replace the `""interpolate""` operator with `""interpolate-hcl""` or `""interpolate-lab""` for perceptually-smooth colour ramps. The style above works on any version ≥ 13.0.0.
+
+---
+
+## 2️⃣  Building the same thing in Kotlin (optional)
+
+If you prefer to construct the style programmatically, the Kotlin DSL mirrors the JSON exactly:
+
+```kotlin
+import org.maplibre.android.maps.Style
+import org.maplibre.android.style.layers.ColorReliefLayer
+import org.maplibre.android.style.sources.RasterDemSource
+import org.maplibre.android.style.expressions.Expression
+import org.maplibre.android.style.expressions.Expression.*
+
+val demSource = RasterDemSource(
+    ""dem"",
+    ""https://example.com/terrarium/{z}/{x}/{y}.png"",
+    RasterDemSource.Options()
+        .withTileSize(256)
+        .withEncoding(""terrarium"")
+)
+
+val reliefLayer = ColorReliefLayer(""relief"", ""dem"").withProperties(
+    PropertyFactory.colorReliefColor(
+        // Use raw() if you need interpolate-hcl / interpolate-lab on newer releases
+        raw(
+            """"""[""interpolate"", [""linear""], [""elevation""],
+                0,   ""#2e8b57"",
+                500, ""#6b8e23"",
+                1500,""#8b5a2b"",
+                2500,""#d2b48c"",
+                3500,""#ffffff""]""""""
+        )
+    )
+)
+
+// Add the source and layer after the style is loaded
+mapView.getMapAsync { mapboxMap ->
+    mapboxMap.setStyle(
+        Style.Builder()
+            .fromUri(""mapbox://styles/mapbox/streets-v11"") // or your own base style
+            .withSource(demSource)
+            .withLayerBelow(reliefLayer, ""water"") // put it under any layers you want to shade
+    )
+}
+```
+
+*`raw()`* is used because the Kotlin `Expression` builders stop at `interpolate`. If you are on a version that supports `interpolate-hcl`/`interpolate-lab`, you can embed those strings the same way.
+
+---
+
+## 3️⃣  What to do if you are **stuck on an older release**
+
+* **Before Android v13.0.0** – `color-relief` does not exist.  
+  *Option 1:* Upgrade the SDK (the Android v13.0.0 release is the first that ships `ColorReliefLayer`).  
+  *Option 2:* Pre-render coloured raster tiles (e.g. PNGs) on the server and use a normal `raster` source. This loses the ability for the cartographer to edit the ramp in-app, but it works on any version.
+
+* **Before Android v13.7.1** – `interpolate-hcl`/`interpolate-lab` are unavailable, so you must use plain `interpolate`. The visual difference is only that the colour transition is linear in RGB rather than perceptually uniform; most cartographers are fine with that.
+
+---
+
+## 4️⃣  Gotchas & tips
+
+| Issue | What to watch for | Fix |
+|-------|-------------------|-----|
+| **DEM tiles not loading** | Make sure the URL pattern (`{z}/{x}/{y}`) matches the tile server and that the tiles are reachable over HTTPS (or add an OkHttp interceptor for custom schemes). | Test the URL in a browser; enable logging (`MapLibre.getLogger().setLogLevel(Log.VERBOSE)`). |
+| **Wrong elevation values** | Terrarium encoding expects the PNG to be 8-bit per channel with the formula `elevation = (R * 256 + G + B/256) - 32768`. MapLibre does this automatically when `""encoding"":""terrarium""` is set. | Verify a single tile with a known elevation (e.g. a 0 m tile should be `#8000` in the red channel). |
+| **Layer disappears** | If the `color-relief` paint value contains an expression the renderer cannot parse (e.g. `interpolate-hcl` on a pre-13.7.1 release), the whole layer is dropped silently. Look for a log line like `[ParseStyle]: value must be a string`. | Either upgrade or replace the expression with a plain `interpolate`. |
+| **Cache-busting** | DEM tiles are often large; you may want to control caching. | Use the standard `Cache-Control` headers on the server, or set `HttpRequest`/`OkHttp` interceptors to add them. |
+| **Performance** | `color-relief` is rendered on the GPU, but very high-resolution DEMs can still be heavy. | Keep the DEM tile size at 256 px (default) and limit the max-zoom of the DEM source to the level you actually need (e.g. `maxzoom: 12`). |
+
+---
+
+## 5️⃣  TL;DR checklist for your app
+
+1. **Upgrade** your MapLibre Android SDK to **v13.0.0** (or newer).  
+2. Add a **`RasterDemSource`** with `""encoding"":""terrarium""`.  
+3. Add a **`ColorReliefLayer`** that uses `[""elevation""]` and an `interpolate` (or `interpolate-hcl`/`interpolate-lab` if you’re on v13.7.1+).  
+4. Place the colour-relief layer **below** the vector layers you want to shade.  
+5. (Optional) Expose the ramp JSON to your cartographer so they can edit break-points without a code change.  
+
+If you cannot upgrade the SDK for some reason, the fallback is to **pre-render coloured raster tiles** on the server and use a normal `raster` source – but that loses the live-tuning advantage.
+
+---
+
+### Quick code snippet you can copy-paste
+
+```kotlin
+// 1️⃣  DEM source (Terrarium)
+val demSource = RasterDemSource(
+    ""dem"",
+    ""https://example.com/terrarium/{z}/{x}/{y}.png"",
+    RasterDemSource.Options()
+        .withTileSize(256)
+        .withEncoding(""terrarium"")
+)
+
+// 2️⃣  Colour-relief layer
+val reliefLayer = ColorReliefLayer(""relief"", ""dem"").withProperties(
+    PropertyFactory.colorReliefColor(
+        raw(
+            """"""[""interpolate"", [""linear""], [""elevation""],
+                0,   ""#2e8b57"",
+                500, ""#6b8e23"",
+                1500,""#8b5a2b"",
+                2500,""#d2b48c"",
+                3500,""#ffffff""]""""""
+        )
+    )
+)
+
+// 3️⃣  Load the style
+mapView.getMapAsync { mapboxMap ->
+    mapboxMap.setStyle(
+        Style.Builder()
+            .fromUri(""mapbox://styles/mapbox/streets-v11"")
+            .withSource(demSource)
+            .withLayerBelow(reliefLayer, ""water"") // put it under water layer, for example
+    )
+}
+```
+
+That’s it – you now have a **live, elevation-banded colour map** that works directly with Terrarium-encoded DEM tiles, no pre-rendered rasters required. Happy mapping!",PASS,1.00,,All assertions passed,

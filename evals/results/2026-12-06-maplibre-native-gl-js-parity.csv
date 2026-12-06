@@ -1,0 +1,1432 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+explicit — no addProtocol on Native; Android serves app-supplied tile bytes another way,skills/maplibre-native-gl-js-parity/SKILL.md,"Android, Kotlin, MapLibre Native. Our vector tiles (MVT) sit in an encrypted blob on the device. I want the style JSON to reference them as `vault://tiles/{z}/{x}/{y}` and have my own code decrypt each tile and hand back the bytes. On the web I do this with `maplibregl.addProtocol`. What is the equivalent on Android?
+","**Short answer**
+
+MapLibre Native on Android has **no `addProtocol` API**.  
+To make a style that contains URLs like  
+
+```json
+{
+  ""type"": ""vector"",
+  ""url"": ""vault://tiles/{z}/{x}/{y}""
+}
+```
+
+you must intercept the request yourself and return the decrypted MVT bytes.  
+There are three supported ways (all work from **android-v11.0.0** onward):
+
+| What you want to do | Recommended Native API | When to use it |
+|---------------------|------------------------|----------------|
+| Keep the style JSON unchanged and let the renderer ask for `vault://…` URLs | **`ModuleProvider` → custom `HttpRequest`** (android-v11.0.0) | Most flexible; works for *any* resource type (tiles, sprites, glyphs, style, etc.) |
+| Create the source in code and hand the tiles to it yourself | **`CustomVectorSource` → `CustomVectorTileProvider`** (android-v13.5.0) | When you prefer a pure-Kotlin source and don’t want the URL-parsing path at all |
+| Keep the style JSON but rewrite the URLs to ordinary `https://…` that you mark, then answer them in an OkHttp interceptor | **`HttpRequestUtil.setOkHttpClient`** (every release) | If you already use OkHttp for other networking and want a single interceptor point |
+
+Below you’ll find a **complete, copy-and-paste-ready example** for the most common pattern – a custom `HttpRequest` that intercepts `vault://` URLs, decrypts the tile, and returns the raw MVT bytes. The other two patterns are also described, so you can pick the one that fits your architecture best.
+
+---
+
+## 1️⃣ Intercept `vault://` with a custom `HttpRequest` (the “addProtocol” analogue)
+
+### Why this works
+*MapLibre Native* asks a **single `HttpRequest` implementation** for *every* network-style resource.  
+Starting with **android-v11.0.0** you can replace the default implementation by installing your own `ModuleProvider`. Inside that provider you can delegate to the stock request for everything you don’t understand, and handle `vault://` yourself.
+
+### Step-by-step
+
+1. **Create a wrapper `HttpRequest`** that checks the URL scheme.  
+   If it starts with `vault://` you decrypt the tile and call `responder.onResponse(...)`.  
+   Otherwise you forward the call to the stock request.
+
+2. **Create a `ModuleProvider`** that returns your wrapper request.
+
+3. **Install the provider** *before* any `MapView`/`MapLibre` instance is created (usually in `Application.onCreate()` or the Activity that creates the first map).
+
+4. **Make sure the style JSON still contains the `vault://` URLs** – MapLibre will pass them straight to your request.
+
+### Full Kotlin example
+
+```kotlin
+// 1️⃣  Your own HttpRequest that knows how to answer vault:// URLs
+class VaultHttpRequest(
+    private val stock: HttpRequest   // the default request implementation
+) : HttpRequest {
+
+    override fun executeRequest(
+        responder: HttpResponder,
+        nativePtr: Long,
+        resourceUrl: String,
+        dataRange: String?,          // not used for MVT tiles
+        etag: String?,
+        modified: String?,
+        offlineUsage: Boolean
+    ) {
+        // -----------------------------------------------------------------
+        // 1️⃣  If it is NOT a vault URL, just hand it to the stock request.
+        // -----------------------------------------------------------------
+        if (!resourceUrl.startsWith(""vault://"")) {
+            stock.executeRequest(
+                responder,
+                nativePtr,
+                resourceUrl,
+                dataRange,
+                etag,
+                modified,
+                offlineUsage
+            )
+            return
+        }
+
+        // ---------------------------------------------------------------
+        // 2️⃣  It IS a vault URL – decrypt the tile.
+        // ---------------------------------------------------------------
+        // Example URL: vault://tiles/12/3456/7890
+        // You can parse the z/x/y if you need them, or just pass the whole
+        // string to your decryption routine.
+        val tileBytes: ByteArray = Vault.decryptTile(resourceUrl)
+            ?: run {
+                // If decryption fails, report a permanent error.
+                responder.handleFailure(
+                    HttpRequest.CONNECTION_ERROR,
+                    ""Failed to decrypt tile $resourceUrl""
+                )
+                return
+            }
+
+        // ---------------------------------------------------------------
+        // 3️⃣  Return the bytes to the renderer.
+        // ---------------------------------------------------------------
+        // The responder signature is:
+        //   onResponse(
+        //       code: Int,
+        //       etag: String?,
+        //       modified: String?,
+        //       cacheControl: String?,
+        //       expires: String?,
+        //       retryAfter: String?,
+        //       xRateLimitReset: String?,
+        //       body: ByteArray
+        //   )
+        responder.onResponse(
+            200,               // HTTP 200 OK
+            null, null, null, null, null, null,
+            tileBytes
+        )
+    }
+
+    // The stock request already knows how to cancel; just forward.
+    override fun cancelRequest() = stock.cancelRequest()
+}
+
+// 2️⃣  A ModuleProvider that hands MapLibre our custom request.
+class VaultModuleProvider(
+    private val stockProvider: ModuleProvider = MapLibre.getModuleProvider()
+) : ModuleProvider by stockProvider {
+
+    // The only method we need to override – everything else is delegated.
+    override fun createHttpRequest(): HttpRequest = VaultHttpRequest(stockProvider.createHttpRequest())
+}
+
+// 3️⃣  Install the provider *once*, before any MapView is inflated.
+class MyApplication : Application() {
+
+    override fun onCreate() {
+        super.onCreate()
+
+        // IMPORTANT: do this before the first MapView is created.
+        MapLibre.setModuleProvider(VaultModuleProvider())
+    }
+}
+```
+
+#### What `Vault.decryptTile()` could look like
+
+```kotlin
+object Vault {
+    /** Decrypts the tile identified by the full vault:// URL.
+     *  Returns the raw MVT bytes or null on failure. */
+    fun decryptTile(vaultUrl: String): ByteArray? {
+        // Example: strip the scheme and split the path.
+        // vault://tiles/12/3456/7890  →  [""tiles"",""12"",""3456"",""7890""]
+        val parts = vaultUrl.removePrefix(""vault://"").split('/')
+        if (parts.size != 4) return null
+
+        val z = parts[1].toInt()
+        val x = parts[2].toInt()
+        val y = parts[3].toInt()
+
+        // Your own storage format – e.g. a SQLite DB, encrypted file, etc.
+        // Here we just pretend we have a function that returns the encrypted blob.
+        val encryptedBlob = MyEncryptedBlobStore.getTile(z, x, y) ?: return null
+
+        // Decrypt (AES-GCM, ChaCha20, whatever you use) and return the raw bytes.
+        return MyCrypto.decrypt(encryptedBlob)
+    }
+}
+```
+
+### What the style JSON looks like
+
+```json
+{
+  ""version"": 8,
+  ""sources"": {
+    ""myVault"": {
+      ""type"": ""vector"",
+      ""url"": ""vault://tiles/{z}/{x}/{y}""
+    }
+  },
+  ""layers"": [
+    {
+      ""id"": ""my-data"",
+      ""type"": ""fill"",
+      ""source"": ""myVault"",
+      ""source-layer"": ""my_layer"",
+      ""paint"": { ""fill-color"": ""#ff6600"", ""fill-opacity"": 0.5 }
+    }
+  ]
+}
+```
+
+*No change to the style is required* – the renderer will call your `VaultHttpRequest` for each tile URL, you decrypt, and the map draws exactly as it would with a normal `https://` source.
+
+---
+
+## 2️⃣ Alternative: `CustomVectorSource` + `CustomVectorTileProvider`
+
+If you prefer **not to touch the URL-loading path at all**, you can create the source entirely in code and give MapLibre a callback that returns the raw MVT bytes for each tile coordinate.
+
+```kotlin
+val vaultSource = CustomVectorSource(
+    id = ""vault"",
+    provider = object : CustomVectorTileProvider {
+        override suspend fun fetchTile(z: Int, x: Int, y: Int): TileData {
+            // Decrypt the tile for the given z/x/y.
+            val bytes = Vault.decryptTile(""vault://tiles/$z/$x/$y"")
+                ?: throw IllegalStateException(""Missing tile $z/$x/$y"")
+            return TileData.Mvt(bytes)          // raw MVT bytes
+        }
+    },
+    scope = lifecycleScope,   // coroutine scope for async fetches
+    maxZoom = 14               // whatever your data supports
+)
+
+// Add the source to the style (after the style is loaded)
+style.addSource(vaultSource)
+
+// Add a layer that uses the source
+style.addLayer(
+    FillLayer(""my-data"", ""vault"")
+        .withSourceLayer(""my_layer"")
+        .withProperties(
+            PropertyFactory.fillColor(Color.parseColor(""#ff6600"")),
+            PropertyFactory.fillOpacity(0.5f)
+        )
+)
+```
+
+*Pros*: you never need a `vault://` URL in the JSON, and you have full Kotlin control over the tile-fetching coroutine.  
+*Cons*: you lose the ability to reference the source from a style that is loaded from the network (the source must be added programmatically).
+
+---
+
+## 3️⃣ Alternative: OkHttp interceptor (if you already use OkHttp)
+
+MapLibre’s default `HttpRequest` ultimately uses **OkHttp** under the hood. You can replace the client with one that contains an interceptor that recognises a *marked* HTTPS URL (e.g. `https://my-app/vault/…` or a query-parameter `vault=1`). This is handy when you already have a central networking layer.
+
+```kotlin
+val client = OkHttpClient.Builder()
+    .addInterceptor { chain ->
+        val request = chain.request()
+        // Example: we tag vault tiles with a query param ?vault=1
+        if (request.url.queryParameter(""vault"") == null) {
+            // Not a vault request – let OkHttp do its normal work.
+            return@addInterceptor chain.proceed(request)
+        }
+
+        // Decrypt the tile.
+        val tileBytes = Vault.decryptTile(request.url.toString())
+            ?: return@addInterceptor chain.proceed(request) // fallback to network
+
+        // Build a synthetic 200 response.
+        Response.Builder()
+            .request(request)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message(""OK"")
+            .body(tileBytes.toResponseBody(null))
+            .build()
+    }
+    .build()
+
+// Tell MapLibre to use this client.
+HttpRequestUtil.setOkHttpClient(client)
+```
+
+*Note*: The interceptor **must be installed before the first `MapView`** is created, just like the `ModuleProvider` approach.
+
+---
+
+## 4️⃣ What **doesn’t** exist (common pitfalls)
+
+| Feature | GL JS | Native (Android) | Why it matters |
+|---------|-------|------------------|----------------|
+| `maplibregl.addProtocol` | ✅ (promise-based since v4.0) | ❌ No equivalent API | You must use one of the three patterns above. |
+| `FileSource.setResourceTransform` (returns a replacement URL) | ✅ | ❌ Returns only a new URL, cannot supply raw bytes. | Not useful for encrypted blobs. |
+| Direct `HttpRequest` creation without a `ModuleProvider` | N/A | ❌ You cannot just `new HttpRequest()` – the native side owns the lifecycle. | Use the `ModuleProvider` wrapper. |
+| `CustomVectorSource` before android-v13.5.0 | N/A | ❌ Not available. | Upgrade to at least v13.5.0 if you want this pattern. |
+
+---
+
+## 5️⃣ Quick checklist for a production-ready implementation
+
+| ✅ | Item |
+|---|------|
+| **Set the provider early** – call `MapLibre.setModuleProvider()` in `Application.onCreate()` or before inflating the first `MapView`. |
+| **Forward unknown URLs** – always delegate to the stock request for anything that isn’t `vault://`. This keeps sprites, glyphs, style JSON, etc., working out-of-the-box. |
+| **Return proper HTTP headers** (optional) – if you have caching metadata (ETag, Cache-Control, Expires) you can pass them in the `onResponse` call. If you don’t, `null` is fine. |
+| **Report failures correctly** – use `responder.handleFailure(HttpRequest.CONNECTION_ERROR, ""msg"")` (or `TEMPORARY_ERROR` / `PERMANENT_ERROR`) so the renderer knows the tile is missing and can retry or show a placeholder. |
+| **Threading** – `executeRequest` is called on a background thread by the native renderer, so you can do decryption synchronously. If decryption is heavy, consider off-loading to a coroutine or a worker pool and block until you have the bytes. |
+| **Testing** – enable `MapLibre.setLogLevel(MapLibre.LOG_LEVEL_DEBUG)` and watch the log for lines like `""[HttpRequest] request: vault://tiles/12/3456/7890""` to confirm your code is being hit. |
+| **Upgrade path** – the `ModuleProvider` API is stable, but keep an eye on the Android changelog for any future “native protocol” additions (e.g., a future `addProtocol`-like API). |
+
+---
+
+## 6️⃣ TL;DR – What to copy into your project
+
+```kotlin
+// 1️⃣ Put this in a file (e.g. VaultHttpRequest.kt)
+class VaultHttpRequest(private val stock: HttpRequest) : HttpRequest {
+    override fun executeRequest(
+        responder: HttpResponder,
+        nativePtr: Long,
+        resourceUrl: String,
+       ",PASS,1.00,,All assertions passed,
+implicit — globe projection is in no MapLibre Native release,skills/maplibre-native-gl-js-parity/SKILL.md,"iOS, Swift, `MLNMapView`. Our style JSON has this at the top level: `""projection"": {""type"": ""globe""}`. In the browser the same style renders as a globe; in the app the map stays flat however far I zoom out. I am on the newest MapLibre iOS from Swift Package Manager. What do I change to get the globe?
+","**Short answer:**  
+MapLibre Native for iOS (the `MLNMapView` you get from the Swift Package Manager) does **not** implement the `""projection"": {""type"":""globe""}` style key yet. The map will always stay in Web-Mercator, no matter which release you are on. The gap is tracked by the open issue **[#3161 – globe projection on Native]** and there is currently no API or setting you can flip to make the globe appear.
+
+Below is a concise “what-to-do” guide for the three practical paths you can take.
+
+---
+
+## 1️⃣ Know the current state
+
+| Feature | GL JS | MapLibre Native iOS | Latest release that *closes* the gap | Open issue |
+|---------|-------|----------------------|--------------------------------------|------------|
+| Globe projection (`projection: ""globe""`) | ✅ (since GL JS 4.0) | ❌ – never shipped | – | **[#3161](https://github.com/maplibre/maplibre-native/issues/3161)** |
+
+*All releases up to the current Swift-Package-Manager version (iOS 7.0.0-beta-… as of Dec 2026) behave the same way.* The style key is simply ignored; you will see a log line like:
+
+```
+[Style] Ignoring unknown top-level key ""projection""
+```
+
+No crash, no warning beyond that.
+
+---
+
+## 2️⃣ What you can **actually** do in an iOS app
+
+| Option | How it works | Pros | Cons |
+|--------|--------------|------|------|
+| **Stay on Mercator** (do nothing) | The map stays flat; all other style features work exactly as they do in GL JS. | No extra code, no extra bundle size. | No globe visual. |
+| **Render the globe in a WebView** | Load the same style with MapLibre GL JS inside a `WKWebView`. | Gives you the exact same globe you see in the browser, with full GL JS feature set. | Requires a WebView, extra JavaScript bundle, and you lose native-only performance/features (e.g., native gestures, offline tile cache). |
+| **Fake a globe with a custom shader** (advanced) | Write a custom `MLNStyleLayer` that applies a spherical-projection fragment shader to the raster background. | Keeps everything native, can be combined with other native layers. | Very experimental, not officially supported, you have to maintain the shader yourself and it won’t give you true globe navigation (no 3-D rotation, no proper pole handling). |
+
+> **Recommendation:** For most apps the quickest path is to embed a `WKWebView` that loads the same style with GL JS. If you need a fully native experience, you’ll have to wait for the native implementation (track #3161) or contribute a PR.
+
+---
+
+## 3️⃣ Minimal example of the WebView approach
+
+```swift
+import SwiftUI
+import WebKit
+
+struct GlobeWebView: UIViewRepresentable {
+    let styleURL = URL(string: ""https://your.server/yourStyle.json"")!
+
+    func makeUIView(context: Context) -> WKWebView {
+        let webView = WKWebView(frame: .zero)
+        // Load a tiny HTML page that boots MapLibre GL JS
+        let html = """"""
+        <!doctype html>
+        <html>
+        <head>
+          <meta charset=""utf-8"" />
+          <script src=""https://unpkg.com/maplibre-gl@4.0.0/dist/maplibre-gl.js""></script>
+          <link href=""https://unpkg.com/maplibre-gl@4.0.0/dist/maplibre-gl.css"" rel=""stylesheet""/>
+          <style>html,body,#map{margin:0;height:100%;width:100%;}</style>
+        </head>
+        <body>
+          <div id=""map""></div>
+          <script>
+            const map = new maplibregl.Map({
+              container: 'map',
+              style: '\(styleURL.absoluteString)',
+              center: [0,0],
+              zoom: 0,
+              projection: 'globe'   // <-- GL JS will honour this
+            });
+          </script>
+        </body>
+        </html>
+        """"""
+        webView.loadHTMLString(html, baseURL: nil)
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+```
+
+Add `GlobeWebView()` to your SwiftUI hierarchy (or embed the same `WKWebView` in a UIKit view controller). The globe will behave exactly like the browser version.
+
+---
+
+## 4️⃣ Keep an eye on the native implementation
+
+- **Issue to watch:** <https://github.com/maplibre/maplibre-native/issues/3161>
+- **Label:** `js-parity` (filters all gaps between GL JS and Native)
+- When a release finally ships globe support, the release notes will contain something like “Add globe projection support (projection: globe)”. At that point you can simply keep the style unchanged; no code changes are required.
+
+---
+
+## 5️⃣ TL;DR checklist
+
+1. **Confirm you are on the latest iOS package** (e.g., `ios-v7.0.0` or later).  
+2. **Know that globe projection is not yet supported** – the style key is ignored.  
+3. **Choose a workaround:**  
+   - ✅ Do nothing (stay flat).  
+   - ✅ Use a `WKWebView` with MapLibre GL JS for a true globe.  
+   - ✅ (Advanced) Write a custom shader layer if you really need a native-only solution.  
+4. **Watch issue #3161** for the future native release that will close the gap.
+
+If you decide to go the WebView route and run into any other style-compatibility quirks, feel free to ask – the same style JSON you use in the browser should work unchanged inside the WebView. Happy mapping!",PASS,1.00,,All assertions passed,
+anti-pattern — porting setTerrain to Kotlin,skills/maplibre-native-gl-js-parity/SKILL.md,"I am porting our web map to Android (Kotlin, MapLibre Native). This is the web code I need to reproduce: `map.addSource('dem', {type: 'raster-dem', url: 'https://example.com/terrain.json'})` followed by `map.setTerrain({source: 'dem', exaggeration: 1.5})`. Give me the Kotlin that does the same thing against `MapLibreMap` / `Style`.
+","**Short answer:**  
+MapLibre Native (Android) does **not** have a `setTerrain()` API and it does not understand the `terrain` block in a style. The only way to get “relief” on the map today is to keep the `raster-dem` source you add and draw a **hillshade** or **color-relief** layer on top of it.  
+
+Below is a complete, copy-and-paste-ready Kotlin example that:
+
+1. Adds the same `raster-dem` source you had in GL JS.  
+2. Adds a `HillshadeLayer` (flat-map shading) **or** a `ColorReliefLayer` (elevation-based colour ramp).  
+3. Shows how to set the exaggeration-like effect (only possible with a colour-ramp; hillshade has a fixed shading model).  
+
+> **Important:**  
+> * The terrain-related feature is still open in MapLibre Native – see issue **[#252](https://github.com/maplibre/maplibre-native/issues/252)**.  
+> * `ColorReliefLayer` is only available from **android-v13.0.0** (released 2026-03-xx). If you are on an older native version you must fall back to `HillshadeLayer` or upgrade.  
+
+---
+
+## 1️⃣ Add the raster-DEM source
+
+```kotlin
+// Assuming you already have a MapLibreMap instance called `mapLibreMap`
+val style = mapLibreMap.getStyle() ?: return   // style must be loaded first
+
+// 1️⃣ raster-DEM source – identical to the GL-JS source
+val demSource = RasterDemSource(
+    ""dem"",                                 // source id
+    ""https://example.com/terrain.json""     // URL to the TileJSON that points to the DEM tiles
+)
+
+// Add the source to the style
+style.addSource(demSource)
+```
+
+> `RasterDemSource` lives in `org.maplibre.android.style.sources.RasterDemSource`.  
+> The URL must point to a **TileJSON** that describes the DEM tiles (just like the GL-JS example).
+
+---
+
+## 2️⃣ Choose a visualisation
+
+### Option A – Hillshade (available in every native release)
+
+```kotlin
+import org.maplibre.android.style.layers.HillshadeLayer
+import org.maplibre.android.style.layers.PropertyFactory.*
+
+val hillshade = HillshadeLayer(""dem-hillshade"", ""dem"").apply {
+    // Optional: tweak the shading parameters
+    hillshadeIlluminationDirection(315.0)   // sun direction, degrees
+    hillshadeExaggeration(1.5)              // visual “exaggeration” of shadows
+    // The default values already give a decent 3-D-look.
+}
+
+// Insert the hillshade layer somewhere in the layer stack.
+// Here we put it just above the first background layer.
+style.addLayerBelow(hillshade, ""background"")
+```
+
+*Hillshade* works on a flat map; it does **not** raise the terrain, but it gives a convincing shaded-relief effect. The `hillshadeExaggeration` property is a visual-only multiplier (it does **not** change geometry).
+
+---
+
+### Option B – Color-relief (requires android-v13.0.0+)
+
+If you need a colour ramp that reacts to elevation (the closest thing to “exaggeration” in GL-JS), use the `ColorReliefLayer`. The layer reads the DEM values via the `[""elevation""]` expression, so you can build any ramp you like – even an HCL/LAB ramp if you are on **android-v13.7.1+**.
+
+```kotlin
+import org.maplibre.android.style.layers.ColorReliefLayer
+import org.maplibre.android.style.layers.PropertyFactory.*
+import org.maplibre.android.style.expressions.Expression
+
+// Example colour ramp (linear interpolation)
+// Feel free to replace the stops with your own palette.
+val colourRamp = Expression.raw(
+    """"""[
+        ""interpolate"",
+        [""linear""],
+        [""elevation""],
+        0,   ""#2e8b57"",
+        500, ""#3b9d70"",
+        1500,""#8b5a2b"",
+        3000,""#ffffff""
+    ]""""""
+)
+
+val colorRelief = ColorReliefLayer(""dem-color-relief"", ""dem"").apply {
+    // Apply the ramp
+    colorReliefColor(colourRamp)
+
+    // Optional: increase visual contrast (no true 3-D exaggeration)
+    // You can also combine with a hillshade layer for both colour + shading.
+}
+
+// Insert the colour-relief layer where you want it.
+style.addLayerBelow(colorRelief, ""background"")
+```
+
+**Why the expression looks like a raw string:**  
+`ColorReliefLayer` (and the `[""elevation""]` expression) is not yet exposed through the typed `Expression` builders, so the easiest way is to pass the JSON string via `Expression.raw()` – this works on **android-v13.0.0** and later.
+
+---
+
+## 3️⃣ Full snippet (source + hillshade + optional colour-relief)
+
+```kotlin
+// 0️⃣ Make sure the style is ready
+mapLibreMap.getMapAsync { map ->
+    map.getStyle { style ->
+
+        // ---- 1️⃣ Add raster-DEM source -------------------------------------------------
+        val demSource = RasterDemSource(
+            ""dem"",
+            ""https://example.com/terrain.json""
+        )
+        style.addSource(demSource)
+
+        // ---- 2️⃣ Add hillshade layer -------------------------------------------------
+        val hillshade = HillshadeLayer(""dem-hillshade"", ""dem"").apply {
+            hillshadeIlluminationDirection(315.0)   // sun direction
+            hillshadeExaggeration(1.5)              // visual exaggeration of shadows
+        }
+        // Insert just above the background (or any other layer you prefer)
+        style.addLayerBelow(hillshade, ""background"")
+
+        // ---- 3️⃣ (Optional) Add colour-relief layer ----------------------------------
+        // Uncomment the block below if you are on android-v13.0.0+ and want a colour ramp.
+        /*
+        val colourRamp = Expression.raw(
+            """"""[
+                ""interpolate"",
+                [""linear""],
+                [""elevation""],
+                0,   ""#2e8b57"",
+                500, ""#3b9d70"",
+                1500,""#8b5a2b"",
+                3000,""#ffffff""
+            ]""""""
+        )
+        val colorRelief = ColorReliefLayer(""dem-color-relief"", ""dem"").apply {
+            colorReliefColor(colourRamp)
+        }
+        style.addLayerBelow(colorRelief, ""background"")
+        */
+    }
+}
+```
+
+---
+
+## 4️⃣ What you **cannot** do (yet)
+
+| GL JS call | Native equivalent | Status |
+|------------|-------------------|--------|
+| `map.setTerrain({source: 'dem', exaggeration: 1.5})` | **None** – no `Terrain` object, no `setTerrain()` method | **Open issue**: [#252](https://github.com/maplibre/maplibre-native/issues/252) |
+| `terrain` block in the style JSON | Ignored – the whole block is dropped silently | Same issue as above |
+
+If you try to add a `terrain` block to the style JSON on Android, the style parser will simply skip it and you’ll see no error in the UI (only a debug log entry). That is why the map appears “flat”.
+
+---
+
+## 5️⃣ TL;DR checklist for your port
+
+1. **Add a `RasterDemSource`** with the same TileJSON URL you used in GL JS.  
+2. **Pick a visualisation:**  
+   * **HillshadeLayer** – works everywhere, gives shaded relief.  
+   * **ColorReliefLayer** (android-v13.0.0+) – colour-by-elevation ramp; you can combine it with hillshade for a richer look.  
+3. **No terrain-exaggeration API** – the only “exaggeration” you can control is the visual shading (`hillshadeExaggeration`) or the colour-ramp you design yourself.  
+4. **Upgrade** to at least **android-v13.0.0** if you want `ColorReliefLayer`; otherwise stay with `HillshadeLayer`.  
+5. **Watch the issue tracker** – when #252 is closed you’ll be able to call `mapLibreMap.setTerrain(...)` (or add a `terrain` block) just like in GL JS.
+
+---
+
+### References (from the skill)
+
+* **Feature gap:** 3D terrain – no release yet; open issue **[#252]**.  
+* **Hillshade:** built-in long before 2026.  
+* **Color-relief:** added in **android-v13.0.0** (PR [#3965]).  
+* **Expression `[""elevation""]`** works from **android-v13.0.0**; `interpolate-hcl`/`interpolate-lab` from **android-v13.7.1**.  
+
+Feel free to ask if you need a Swift/iOS equivalent or more advanced colour-ramp examples!",PASS,1.00,,All assertions passed,
+implicit — interpolate-hcl drops the layer on Native before android-v13.7.1,skills/maplibre-native-gl-js-parity/SKILL.md,"One style JSON, shared between our web app (MapLibre GL JS) and our Android app (MapLibre Native, org.maplibre.gl:android-sdk 13.6.1). On Android this layer never draws, while every other layer in the style is fine and there is no crash: `{""id"": ""density"", ""type"": ""fill"", ""source"": ""tracts"", ""source-layer"": ""tracts"", ""paint"": {""fill-color"": [""interpolate-hcl"", [""linear""], [""get"", ""density""], 0, ""#f7fbff"", 5000, ""#08306b""]}}`. The same style is correct in the browser. Where do I look?
+","**What’s happening**
+
+`interpolate-hcl` (and its sibling `interpolate-lab`) were added to MapLibre Native only in **android-v13.7.1** (and iOS-v7.0.0).  
+Your Android app is using **android-sdk 13.6.1**, which predates that release. When the style parser meets an expression it does not understand it silently **drops the whole layer** – no crash, no warning in the UI, just a log line like:
+
+```
+[ParseStyle] value must be a string   // or “Failed to parse expression …”
+```
+
+That is exactly the symptom you’re seeing: the “density” fill layer never appears while the rest of the map renders fine.
+
+---
+
+## Where to look
+
+| Step | What to check | How to see it |
+|------|----------------|---------------|
+| **1️⃣ Log output** | Look for a parse-error line when the style is loaded. | In Android Studio Logcat filter for `MapLibre` or `ParseStyle`. You’ll see something similar to: <br>`[ParseStyle]: value must be a string` <br>`[ParseStyle]: Unable to parse expression for property fill-color` |
+| **2️⃣ Style-parsing callback** | If you attach a `Style.OnStyleLoadedListener` you can inspect `style.getLayer(""density"")` – it will be `null`. | ```kotlin
+mapboxMap.getStyle { style ->
+    Log.d(""MyApp"", ""density layer present? ${style.getLayer(""density"") != null}"")
+}
+``` |
+| **3️⃣ Native changelog** | Verify which SDK version introduced the expression. | Android CHANGELOG → **13.7.1** – “Add support for interpolate-hcl and interpolate-lab” (PR #4668). |
+| **4️⃣ Compare versions** | Confirm the exact SDK you are linking against. | In `build.gradle` check `implementation ""org.maplibre.gl:android-sdk:13.6.1""` (or the version resolved by Gradle). |
+
+If you see the log line and the layer is missing, the root cause is the unsupported expression.
+
+---
+
+## How to fix it
+
+### ✅ 1. Upgrade the SDK (recommended)
+
+```gradle
+implementation ""org.maplibre.gl:android-sdk:13.7.1""
+```
+
+or any later version (13.8.x, 13.9.x, …). After the upgrade the same style JSON works unchanged.
+
+> **Note:** 13.7.1 is the first version that ships `interpolate-hcl`/`interpolate-lab`. If you cannot move to that exact version, any newer release (13.8.0+, 14.x, …) also contains the fix.
+
+### ✅ 2. Keep 13.6.1 and replace the expression
+
+If you must stay on 13.6.1, rewrite the paint value using the classic `interpolate` expression with intermediate stops that approximate the HCL ramp:
+
+```json
+""fill-color"": [
+  ""interpolate"",
+  [""linear""],
+  [""get"", ""density""],
+  0,    ""#f7fbff"",
+  1000, ""#e0ecf4"",
+  2000, ""#c6dbef"",
+  3000, ""#9ecae1"",
+  4000, ""#6baed6"",
+  5000, ""#08306b""
+]
+```
+
+You can generate the intermediate colors with a small script (e.g., using `chroma-js` or Python’s `colorsys`) to mimic the HCL interpolation.
+
+### ✅ 3. Dynamically switch based on SDK version
+
+If you ship a single APK that may run on devices with different SDK versions (e.g., you bundle the SDK as a library), you can detect the runtime version and adjust the style on the fly:
+
+```kotlin
+val version = MapLibre.getVersion()   // returns ""13.6.1"", ""13.7.1"", …
+if (Version(version) < Version(""13.7.1"")) {
+    // replace the layer with a plain interpolate expression
+    style.addLayer(
+        FillLayer(""density"", ""tracts"")
+            .withSourceLayer(""tracts"")
+            .withProperties(
+                PropertyFactory.fillColor(
+                    Expression.interpolate(
+                        Expression.linear(),
+                        Expression.get(""density""),
+                        Expression.stop(0, Color.parseColor(""#f7fbff"")),
+                        Expression.stop(1000, Color.parseColor(""#e0ecf4"")),
+                        // … more stops …
+                        Expression.stop(5000, Color.parseColor(""#08306b""))
+                    )
+                )
+            )
+    )
+} else {
+    // let the original style load (it already contains interpolate-hcl)
+}
+```
+
+---
+
+## Quick checklist for future parity issues
+
+| Symptom | Likely missing feature | Check in Native changelog | Fix |
+|---------|------------------------|---------------------------|-----|
+| Layer disappears, no crash, style uses `interpolate-hcl`/`interpolate-lab` | Expressions added in 13.7.1 | Android CHANGELOG → “Add support for interpolate-hcl and interpolate-lab” | Upgrade SDK or replace expression |
+| Globe projection (`""projection"":{""type"":""globe""}`) never appears | Globe support not shipped (still open #3161) | No release notes mention globe | Use Mercator or embed GL JS in a WebView |
+| `map.setTerrain(...)` does nothing | 3D terrain not yet in Native (open #252) | No terrain release | Use `hillshade` or `color-relief` instead |
+| Custom scheme (`vault://…`) never loads | No `addProtocol` API | Issue #3562 open | Implement a `ModuleProvider`/`HttpRequest` (Android) or `URLProtocol` (iOS) |
+| `color-relief` layer missing | Added in 13.0.0 (Android) / 6.24.0 (iOS) | Verify you’re on ≥ those versions | Upgrade or remove the layer |
+| `.pmtiles` URLs fail | Built-in support added in 11.8.0 (Android) / 6.10.0 (iOS) | Check version | Upgrade or use another source |
+
+---
+
+### TL;DR for your case
+
+1. **Upgrade** your Android dependency to **13.7.1** (or newer).  
+2. If you can’t upgrade, **replace** `interpolate-hcl` with a regular `interpolate` ramp that approximates the colors.  
+3. Verify by watching Logcat for any `[ParseStyle]` messages and by confirming `style.getLayer(""density"")` is non-null after the style loads.
+
+That will make the “density” fill layer appear exactly as it does in your web app. Happy mapping!",PASS,1.00,,All assertions passed,
+explicit — color-relief exists on MapLibre Native,skills/maplibre-native-gl-js-parity/SKILL.md,"Android, MapLibre Native (Kotlin). I have Terrarium-encoded DEM tiles and I want elevation-banded color under my vector layers — green lowlands through brown to white peaks, with the breakpoints in the style so our cartographer can tune them. Can I do that in a MapLibre Android app, or do I have to pre-render colored raster tiles and ship those instead?
+","**Short answer:**  
+Yes – you can colour-code a Terrarium-encoded DEM directly in a MapLibre Android app.  
+All you need is a **`raster-dem` source** that tells MapLibre the tiles are Terrarium-encoded and a **`color-relief` layer** that draws the elevation-banded colours.  
+The feature has been shipped since **android-v13.0.0** (color-relief) and **android-v13.7.1** (optional `interpolate-hcl` / `interpolate-lab` for smoother colour ramps).  
+If you are stuck on an older native version you will have to fall back to pre-rendered coloured raster tiles, but on any current release you can do it entirely in-style.
+
+---
+
+## 1. What the renderer actually does
+
+| Feature | GL JS | MapLibre Native (Android) | Since |
+|---------|------|---------------------------|-------|
+| `color-relief` layer | ✅ (5.6.0) | ✅ | **android-v13.0.0** |
+| Terrarium DEM encoding (`""encoding"":""terrarium""`) | ✅ | ✅ | **android-v13.0.0** |
+| `interpolate-hcl` / `interpolate-lab` in the colour ramp | ✅ | ✅ | **android-v13.7.1** |
+| 3-D terrain (`map.setTerrain`) | ✅ | ❌ (still open #252) | – |
+
+So the only thing you *cannot* do on Native is raise the map into 3-D; you can still colour the DEM on a flat map.
+
+---
+
+## 2. Minimal style JSON that works on Android
+
+```json
+{
+  ""version"": 8,
+  ""sources"": {
+    ""dem"": {
+      ""type"": ""raster-dem"",
+      ""url"": ""https://my.cdn/terrarium/{z}/{x}/{y}.png"",
+      ""tileSize"": 256,
+      ""encoding"": ""terrarium""          // <-- tells Native the tiles are Terrarium-encoded
+    },
+    ""vector"": {
+      ""type"": ""vector"",
+      ""url"": ""https://my.cdn/tiles/{z}/{x}/{y}.pbf""
+    }
+  },
+
+  ""layers"": [
+    // 1️⃣ colour-relief layer – draws the elevation-banded colours
+    {
+      ""id"": ""relief"",
+      ""type"": ""color-relief"",
+      ""source"": ""dem"",
+      ""paint"": {
+        // Simple linear ramp (you can replace with interpolate-hcl/lab if you have v13.7.1+)
+        ""color-relief-color"": [
+          ""interpolate"",
+          [""linear""],
+          [""elevation""],               // DEM value at the pixel (in metres)
+          0,   ""#2e8b57"",              // lowlands – dark green
+          500, ""#6abf5c"",              // gentle hills – light green
+          1500, ""#c2b280"",             // foothills – tan
+          2500, ""#8b5a2b"",             // lower mountains – brown
+          3500, ""#d2b48c"",             // upper slopes – wheat
+          4500, ""#ffffff""              // peaks – white
+        ]
+      }
+    },
+
+    // 2️⃣ your vector data – placed *above* the colour-relief layer
+    {
+      ""id"": ""roads"",
+      ""type"": ""line"",
+      ""source"": ""vector"",
+      ""source-layer"": ""roads"",
+      ""paint"": {
+        ""line-color"": ""#000"",
+        ""line-width"": 2
+      }
+    }
+  ]
+}
+```
+
+*What the cartographer can tune* – just edit the stop-value pairs in `color-relief-color`. No code changes are required.
+
+---
+
+## 3. Using the style from Kotlin
+
+If you prefer to build the source/layer programmatically (e.g. you want to switch DEM archives at runtime), the same thing can be expressed with the Android SDK:
+
+```kotlin
+import org.maplibre.android.maps.Style
+import org.maplibre.android.style.layers.ColorReliefLayer
+import org.maplibre.android.style.sources.RasterDemSource
+import org.maplibre.android.style.expressions.Expression
+
+// 1️⃣ Add the raster-dem source
+val demSource = RasterDemSource(
+    ""dem"",
+    ""https://my.cdn/terrarium/{z}/{x}/{y}.png"",
+    RasterDemSource.Builder()
+        .tileSize(256)
+        .encoding(""terrarium"")          // <-- important
+        .build()
+)
+style.addSource(demSource)
+
+// 2️⃣ Add the colour-relief layer
+val reliefLayer = ColorReliefLayer(""relief"", ""dem"").withProperties(
+    PropertyFactory.colorReliefColor(
+        // Linear ramp – replace with Expression.raw(...) if you need hcl/lab
+        Expression.interpolate(
+            Expression.linear(),
+            Expression.get(""elevation""),
+            Expression.stop(0,    Expression.color(Color.parseColor(""#2e8b57""))),
+            Expression.stop(500,  Expression.color(Color.parseColor(""#6abf5c""))),
+            Expression.stop(1500, Expression.color(Color.parseColor(""#c2b280""))),
+            Expression.stop(2500, Expression.color(Color.parseColor(""#8b5a2b""))),
+            Expression.stop(3500, Expression.color(Color.parseColor(""#d2b48c""))),
+            Expression.stop(4500, Expression.color(Color.parseColor(""#ffffff"")))
+        )
+    )
+)
+style.addLayerBelow(reliefLayer, ""water"")   // put it under your vector layers
+```
+
+### If you want a smoother colour space
+
+From **android-v13.7.1** you can use the `interpolate-hcl` or `interpolate-lab` expressions, which give perceptually-even colour transitions. The SDK does not have typed builders for them yet, so you have to inject the raw JSON:
+
+```kotlin
+val hclRamp = Expression.raw(
+    """"""[""interpolate"", [""interpolate-hcl""], [""elevation""],
+        0,   ""#2e8b57"",
+        500, ""#6abf5c"",
+        1500, ""#c2b280"",
+        2500, ""#8b5a2b"",
+        3500, ""#d2b48c"",
+        4500, ""#ffffff""]""""""
+)
+
+val reliefLayer = ColorReliefLayer(""relief"", ""dem"")
+    .withProperties(PropertyFactory.colorReliefColor(hclRamp))
+style.addLayer(reliefLayer)
+```
+
+---
+
+## 4. What to do if you are on an older native version
+
+| Your version | Missing feature | Work-around |
+|--------------|----------------|------------|
+| `< android-v13.0.0` | No `color-relief` layer | Pre-render the coloured raster (e.g. using GDAL `gdaldem color-relief`) and add it as a normal `raster` source. |
+| `< android-v13.7.1` | No `interpolate-hcl` / `interpolate-lab` | Use a plain `interpolate` with enough intermediate stops (as shown in the JSON example) to approximate the desired gradient. |
+| Any version | Need true 3-D terrain | Not possible yet – you must either (a) embed a WebView that runs MapLibre GL JS, or (b) wait for the native issue #252 to be resolved. |
+
+---
+
+## 5. Checklist before you ship
+
+1. **Native version** – make sure your `implementation(""org.maplibre.android:android-sdk:13.7.1"")` (or newer) is in your `build.gradle`.  
+2. **DEM source URL** – the URL must resolve to PNG tiles that follow the Terrarium encoding (elevation = (R × 256 + G + B/256) − 32768).  
+3. **`encoding"":""terrarium""`** – without this the DEM will be interpreted as Mapbox-terrain-rgb and the elevation values will be wildly wrong.  
+4. **Layer order** – `color-relief` must be *below* any vector layers you want to see on top (use `addLayerBelow` or `addLayerAt`).  
+5. **Cache** – the DEM tiles are cached automatically by the native file source, just like any other raster source.  
+
+---
+
+## 6. TL;DR code snippet (complete minimal activity)
+
+```kotlin
+class MapActivity : AppCompatActivity() {
+
+    private lateinit var mapView: MapView
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        MapLibre.getInstance(this)          // make sure the SDK is initialised
+        setContentView(R.layout.activity_map)
+
+        mapView = findViewById(R.id.mapView)
+        mapView.getMapAsync { mapboxMap ->
+            mapboxMap.setStyle(
+                Style.Builder()
+                    .fromUri(""mapbox://styles/mapbox/streets-v11"") // any base style
+                    .withSource(
+                        RasterDemSource(
+                            ""dem"",
+                            ""https://my.cdn/terrarium/{z}/{x}/{y}.png"",
+                            RasterDemSource.Builder()
+                                .tileSize(256)
+                                .encoding(""terrarium"")
+                                .build()
+                        )
+                    )
+                    .withLayer(
+                        ColorReliefLayer(""relief"", ""dem"").withProperties(
+                            PropertyFactory.colorReliefColor(
+                                Expression.interpolate(
+                                    Expression.linear(),
+                                    Expression.get(""elevation""),
+                                    Expression.stop(0,    Expression.color(Color.parseColor(""#2e8b57""))),
+                                    Expression.stop(500,  Expression.color(Color.parseColor(""#6abf5c""))),
+                                    Expression.stop(1500, Expression.color(Color.parseColor(""#c2b280""))),
+                                    Expression.stop(2500, Expression.color(Color.parseColor(""#8b5a2b""))),
+                                    Expression.stop(3500, Expression.color(Color.parseColor(""#d2b48c""))),
+                                    Expression.stop(4500, Expression.color(Color.parseColor(""#ffffff"")))
+                                )
+                            )
+                        )
+                    )
+            )
+        }
+    }
+
+    override fun onStart() { super.onStart(); mapView.onStart() }
+    override fun onStop()  { super.onStop();  mapView.onStop()  }
+    override fun onDestroy() { super.onDestroy(); mapView.onDestroy() }
+    // … other lifecycle callbacks …
+}
+```
+
+Run this on a device with **android-v13.7.1** (or newer) and you’ll see a flat map coloured exactly as the cartographer’s breakpoints dictate, with your vector data rendered on top.
+
+---
+
+### Bottom line
+
+*You do **not** have to pre-render coloured raster tiles.*  
+Use a **Terrarium-encoded `raster-dem` source** + a **`color-relief` layer** (available from android-v13.0.0).  
+If you need smoother colour interpolation, upgrade to **android-v13.7.1** and use `interpolate-hcl`/`interpolate-lab`.  
+Only if you are stuck on an older native version would you need to fall back to pre-rendered coloured rasters.",FAIL,0.50,,Could not extract JSON from llm-rubric response,
+explicit — pmtiles:// is a built-in MapLibre Native scheme,skills/maplibre-native-gl-js-parity/SKILL.md,"iOS, Swift, MapLibre Native. Our basemap is one 3 GB `.pmtiles` archive on Cloudflare R2. On the web we register the PMTiles protocol with the `pmtiles` npm package and point the source at `pmtiles://https://...`. What is the iOS equivalent — do I need to stand up a tile server, convert the archive to MBTiles, or write a custom source?
+","**Short answer**
+
+You **do not** need a tile server, an MBTiles conversion, or a custom source.  
+MapLibre Native for iOS has built-in support for the `pmtiles://` scheme (added in **iOS v6.10.0**).  
+Just point the vector- or raster-source URL in your style (or in code) to the remote archive:
+
+```json
+{
+  ""id"": ""world"",
+  ""type"": ""vector"",
+  ""url"": ""pmtiles://https://<your-bucket>.r2.cloudflarestorage.com/world.pmtiles""
+}
+```
+
+or, in Swift:
+
+```swift
+let world = MLNVectorTileSource(
+    identifier: ""world"",
+    configurationURLString: ""pmtiles://https://<your-bucket>.r2.cloudflarestorage.com/world.pmtiles""
+)
+style.addSource(world)
+```
+
+That’s it – the archive will be streamed directly from Cloudflare R2 and cached by MapLibre’s internal tile cache.
+
+---
+
+## Full walkthrough
+
+### 1. Verify you are on a recent Native iOS version
+
+| Minimum version | Feature that appears |
+|-----------------|----------------------|
+| **iOS v6.10.0** | `pmtiles://` scheme is recognized (remote archives) |
+| **iOS v6.24.0** | `color-relief` layer (if you want elevation-shaded colors) |
+| **iOS v7.0.0**  | `interpolate-hcl` / `interpolate-lab` expressions |
+
+If you are on an older version, update the MapLibre Native pod (or Swift Package) to at least **6.10.0**.
+
+```ruby
+# Podfile
+pod 'MapLibre', '~> 6.10'
+```
+
+or
+
+```swift
+// Swift Package Manager
+.package(url: ""https://github.com/maplibre/maplibre-native.git"", .upToNextMajor(from: ""6.10.0""))
+```
+
+### 2. Put the `pmtiles://` URL in the style JSON (preferred)
+
+If you already have a style that works in the browser, just replace the source URL:
+
+```json
+{
+  ""version"": 8,
+  ""sources"": {
+    ""basemap"": {
+      ""type"": ""vector"",
+      ""url"": ""pmtiles://https://my-bucket.r2.cloudflarestorage.com/basemap.pmtiles""
+    }
+  },
+  ""layers"": [
+    // …your layers that reference the ""basemap"" source…
+  ]
+}
+```
+
+Load the style exactly as you would a normal URL:
+
+```swift
+let mapView = MLNMapView(frame: view.bounds)
+view.addSubview(mapView)
+
+mapView.styleURL = URL(string: ""https://my-server.com/style.json"")
+```
+
+MapLibre will:
+
+1. See the `pmtiles://` scheme,
+2. Open the remote archive via an HTTP GET request,
+3. Parse the internal tile index,
+4. Serve vector tiles (or raster tiles) on-demand,
+5. Cache the bytes in its normal `MLNFileSource` cache.
+
+### 3. If you prefer to add the source in code (optional)
+
+Sometimes you want to add the source programmatically (e.g., you need to change the URL at runtime). Use the **`configurationURLString:`** initializer – **do not** use the `URL` initializer on iOS 17+, because `URL(string:)` mangles the double-scheme (`pmtiles://https://…`) and the source will never load (see issue #3151).
+
+```swift
+// Swift – add a vector source from a remote PMTiles archive
+let pmtilesURL = ""pmtiles://https://my-bucket.r2.cloudflarestorage.com/basemap.pmtiles""
+
+let vectorSource = MLNVectorTileSource(
+    identifier: ""basemap"",
+    configurationURLString: pmtilesURL
+)
+
+// Add the source to the style (wait until the style is loaded)
+mapView.style?.addSource(vectorSource)
+
+// Then add layers that reference the source, e.g.:
+let fillLayer = MLNFillStyleLayer(identifier: ""land"", source: vectorSource)
+fillLayer.sourceLayerIdentifier = ""land""
+mapView.style?.addLayer(fillLayer)
+```
+
+### 4. Network configuration (only if you need custom headers)
+
+MapLibre builds its `URLSession` from `MLNNetworkConfiguration.sharedManager.sessionConfiguration`.  
+If your R2 bucket requires authentication (e.g., signed URLs, bearer token, or custom headers), inject a `URLProtocol` or modify the session configuration **before** the first `MLNMapView` is created:
+
+```swift
+let config = MLNNetworkConfiguration.sharedManager.sessionConfiguration
+config.httpAdditionalHeaders = [
+    ""Authorization"": ""Bearer <your-token>""
+]
+MLNNetworkConfiguration.sharedManager.sessionConfiguration = config
+```
+
+Or, for more complex logic, register a custom `URLProtocol` that intercepts `pmtiles://` requests, rewrites them to a signed `https://` URL, and returns the response.
+
+### 5. Caching & offline considerations
+
+* The built-in `MLNFileSource` cache works exactly as it does for normal HTTP tiles.  
+* If you want the archive to be bundled with the app (e.g., for offline use), copy it into the app bundle and reference it with the **asset** scheme:
+
+```json
+""url"": ""pmtiles://asset://world.pmtiles""
+```
+
+* Since **android-v13.7.1** and **ios-v7.0.0** you can also use `pmtiles://asset://` for archives packaged in the APK/APKs or the iOS bundle.
+
+### 6. Common pitfalls & how to avoid them
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| **No tiles appear, no error** | Using `MLNVectorTileSource(identifier:configurationURL:)` with a `URL` that contains `pmtiles://https://…` on iOS 17+. | Use `configurationURLString:` instead of the `URL` initializer. |
+| **Tiles load slowly / repeatedly** | The remote archive is not being cached because the HTTP response lacks cache headers. | Ensure Cloudflare R2 returns `Cache-Control`/`ETag` headers, or add them via a Cloudflare Worker. |
+| **Authentication required** | R2 bucket is private and you are using a plain URL. | Use signed URLs (short-lived) or add an `Authorization` header via `MLNNetworkConfiguration`. |
+| **App crashes on startup** | Using a MapLibre version older than 6.10.0 (no `pmtiles` support). | Update the pod / Swift package to ≥ 6.10.0. |
+| **`color-relief` layer does not render** | Running iOS < 6.24.0. | Upgrade to at least iOS 6.24.0 (or use `hillshade` as a fallback). |
+
+### 7. When you *would* need a custom source
+
+Only consider a custom source if:
+
+* You need to **decrypt** or **transform** the tile bytes before MapLibre sees them (e.g., proprietary encryption).  
+* You want to **serve tiles from a non-HTTP store** (e.g., local SQLite, encrypted file system) that cannot be expressed as a `pmtiles://` archive.
+
+In those cases you can subclass `MLNTileSource` or use the **`CustomVectorSource`** pattern on Android. On iOS there is currently no public “custom vector source” API; the usual workaround is to host a tiny local HTTP server (e.g., GCDWebServer) that serves the decrypted MVT bytes, then point the source at `http://localhost:…`. This is more complex and rarely needed because the built-in `pmtiles://` scheme already covers the vast majority of use-cases.
+
+---
+
+## TL;DR checklist for your 3 GB PMTiles on Cloudflare R2
+
+1. **Upgrade** to MapLibre Native iOS ≥ 6.10.0.  
+2. In your style JSON (or in Swift code) set the source URL to  
+   `pmtiles://https://<bucket>.r2.cloudflarestorage.com/your-archive.pmtiles`.  
+3. If the bucket is private, add the required auth header via `MLNNetworkConfiguration`.  
+4. Load the style as usual – MapLibre will stream the archive, cache tiles, and render them.  
+5. No tile server, no MBTiles conversion, no custom source required.
+
+That’s all you need to get the same “PMTiles-only” workflow on iOS that you have on the web with the `pmtiles` npm package. Happy mapping!",PASS,1.00,,All assertions passed,
+negative — registering a custom protocol in the browser,skills/maplibre-native-gl-js-parity/SKILL.md,"Browser app, MapLibre GL JS, TypeScript. I want to serve vector tiles out of an in-browser IndexedDB cache under a `cache://` scheme, so my style can reference `cache://tiles/{z}/{x}/{y}`. Show me how to register the protocol.
+","Below is a **complete, minimal example** that shows how to:
+
+1. **Create an IndexedDB store** for vector-tile blobs (`cache://tiles/{z}/{x}/{y}`)  
+2. **Register a custom protocol** (`cache://`) with `maplibregl.addProtocol` (available since MapLibre GL JS 4.0)  
+3. **Tell the map to use that protocol** in the style source URL.
+
+You can drop the code into a plain HTML page (or a TypeScript project) and it will work out-of-the-box.
+
+---
+
+## 1️⃣  Set up IndexedDB (tiny wrapper)
+
+We’ll use the tiny-but-well-tested **[idb](https://github.com/jakearchibald/idb)** library – it gives you a Promise-based API that works in all modern browsers.
+
+```ts
+// npm install idb   (or include the UMD build from a CDN)
+import { openDB, DBSchema, IDBPDatabase } from 'idb';
+
+// Define the shape of our DB
+interface TileDB extends DBSchema {
+  tiles: {
+    key: string;               // “z/x/y” (e.g. “12/3456/7890”)
+    value: Uint8Array;         // raw MVT bytes
+  };
+}
+
+// Open (or create) the DB
+let dbPromise: Promise<IDBPDatabase<TileDB>> | null = null;
+function getDB() {
+  if (!dbPromise) {
+    dbPromise = openDB<TileDB>('maplibre-tile-cache', 1, {
+      upgrade(db) {
+        db.createObjectStore('tiles');
+      },
+    });
+  }
+  return dbPromise;
+}
+```
+
+### Helper: read a tile from the cache
+
+```ts
+/** Returns the raw MVT bytes for a tile, or `null` if it isn’t cached. */
+async function getTileFromCache(z: number, x: number, y: number): Promise<Uint8Array | null> {
+  const db = await getDB();
+  const key = `${z}/${x}/${y}`;
+  return await db.get('tiles', key);
+}
+
+/** Store a tile – useful for a pre-fetch step or a background sync. */
+async function putTileInCache(z: number, x: number, y: number, data: Uint8Array) {
+  const db = await getDB();
+  const key = `${z}/${x}/${y}`;
+  await db.put('tiles', data, key);
+}
+```
+
+---
+
+## 2️⃣  Register the `cache://` protocol
+
+`maplibregl.addProtocol` expects a **handler function** that receives the URL (minus the scheme) and returns a **Promise** that resolves to a `Response`-like object:
+
+```ts
+import maplibregl from 'maplibre-gl';
+
+// The handler receives the part after the scheme, e.g. ""tiles/12/3456/7890""
+maplibregl.addProtocol('cache', async (params) => {
+  // params.url is the full URL (including scheme) – we only need the path.
+  // Strip the leading slash if present.
+  const path = params.url.replace(/^cache:\/\//, '').replace(/^\/+/, '');
+
+  // Expected pattern: tiles/{z}/{x}/{y}
+  const match = path.match(/^tiles\/(\d+)\/(\d+)\/(\d+)$/);
+  if (!match) {
+    // If the URL does not match our pattern, return a 404-like response.
+    return {
+      data: null,
+      cacheControl: null,
+      expires: null,
+      // 404 signals the map to treat the tile as missing.
+      status: 404,
+      // Optional: a short error message for debugging.
+      error: `Invalid cache URL: ${params.url}`,
+    };
+  }
+
+  const [, zStr, xStr, yStr] = match;
+  const z = Number(zStr);
+  const x = Number(xStr);
+  const y = Number(yStr);
+
+  // Try to read the tile from IndexedDB.
+  const tileBytes = await getTileFromCache(z, x, y);
+
+  if (!tileBytes) {
+    // Tile not cached → 404. The map will request the next source (if you have a fallback)
+    // or just leave the tile empty.
+    return {
+      data: null,
+      cacheControl: null,
+      expires: null,
+      status: 404,
+    };
+  }
+
+  // Success! Return the raw bytes. MapLibre expects an ArrayBuffer or Uint8Array.
+  return {
+    data: tileBytes.buffer,          // ArrayBuffer
+    cacheControl: null,
+    expires: null,
+    // 200 is the default, but we set it explicitly for clarity.
+    status: 200,
+    // Optional: set a content-type header – helps debugging tools.
+    headers: { 'Content-Type': 'application/vnd.mapbox-vector-tile' },
+  };
+});
+```
+
+**What the handler returns**
+
+| Property | Meaning |
+|----------|---------|
+| `data` | `ArrayBuffer` / `Uint8Array` with the tile bytes (or `null` for 404). |
+| `status` | HTTP-like status code (`200` for success, `404` for “not found”). |
+| `cacheControl` / `expires` | Optional caching hints; can be omitted. |
+| `headers` | Optional map of response headers (e.g. `Content-Type`). |
+| `error` | Optional string for debugging; not shown to the user. |
+
+> **Tip:** If you want the map to fall back to a remote source when a tile is missing, add a second source (e.g. an `url` source) **after** the cached source in the style. The map will try the first source, get a 404, then automatically request the next source.
+
+---
+
+## 3️⃣  Use the protocol in a style
+
+Now you can reference the cached tiles exactly as you described:
+
+```ts
+const map = new maplibregl.Map({
+  container: 'map',               // id of the <div>
+  style: {
+    version: 8,
+    sources: {
+      // The cached source – points to our custom scheme.
+      cachedTiles: {
+        type: 'vector',
+        // The `{z}/{x}/{y}` placeholders are filled in by the renderer.
+        // The leading slash after the scheme is optional.
+        url: 'cache://tiles/{z}/{x}/{y}'
+      },
+
+      // OPTIONAL fallback source (e.g. a public vector tile service)
+      // This will be tried only if the cached source returns 404.
+      fallbackTiles: {
+        type: 'vector',
+        url: 'https://demotiles.maplibre.org/tiles/{z}/{x}/{y}.pbf'
+      }
+    },
+    layers: [
+      {
+        id: 'water',
+        type: 'fill',
+        source: 'cachedTiles',          // or 'fallbackTiles' if you prefer
+        'source-layer': 'water',
+        paint: { 'fill-color': '#a0c8f0' }
+      }
+      // …other layers…
+    ]
+  },
+  center: [0, 0],
+  zoom: 2
+});
+```
+
+### How the request flow works
+
+1. **MapLibre** builds the tile URL, e.g. `cache://tiles/12/3456/7890`.
+2. The **protocol handler** (`addProtocol('cache', …)`) receives that URL.
+3. It looks up the tile in IndexedDB.
+   * **Found** → returns `status: 200` + the tile bytes → the map renders it.
+   * **Not found** → returns `status: 404`.  
+     If you have a second source in the style, the renderer automatically retries that source; otherwise the tile stays empty.
+
+---
+
+## 4️⃣  (Optional) Pre-populate the cache
+
+If you want to fill the cache ahead of time (e.g. on first app launch or during a background sync), you can fetch tiles from a remote source and store them:
+
+```ts
+async function prefetchTiles(
+  sourceUrlTemplate: string,   // e.g. ""https://.../tiles/{z}/{x}/{y}.pbf""
+  z: number,
+  xRange: [number, number],
+  yRange: [number, number]
+) {
+  const [xMin, xMax] = xRange;
+  const [yMin, yMax] = yRange;
+
+  const promises: Promise<void>[] = [];
+
+  for (let x = xMin; x <= xMax; x++) {
+    for (let y = yMin; y <= yMax; y++) {
+      const url = sourceUrlTemplate
+        .replace('{z}', String(z))
+        .replace('{x}', String(x))
+        .replace('{y}', String(y));
+
+      const p = fetch(url)
+        .then(r => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.arrayBuffer();
+        })
+        .then(buf => putTileInCache(z, x, y, new Uint8Array(buf)))
+        .catch(err => console.warn('Failed to cache tile', {z, x, y, err}));
+
+      promises.push(p);
+    }
+  }
+
+  await Promise.all(promises);
+  console.log(`Prefetched ${promises.length} tiles for z=${z}`);
+}
+
+// Example: cache all tiles for zoom 5 (world-wide)
+prefetchTiles('https://demotiles.maplibre.org/tiles/{z}/{x}/{y}.pbf', 5, [0, 31], [0, 31]);
+```
+
+---
+
+## 5️⃣  Full HTML / TypeScript Demo (copy-paste)
+
+```html
+<!DOCTYPE html>
+<html lang=""en"">
+<head>
+  <meta charset=""UTF-8"">
+  <title>MapLibre GL JS – cache:// protocol demo</title>
+  <link href=""https://unpkg.com/maplibre-gl@4.0.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <style>
+    body, html { margin:0; padding:0; height:100%; }
+    #map { width:100%; height:100%; }
+  </style>
+</head>
+<body>
+<div id=""map""></div>
+
+<script type=""module"">
+  // ---- 1️⃣  IndexedDB wrapper (using idb) ----
+  import { openDB } from 'https://cdn.jsdelivr.net/npm/idb@8/+esm';
+
+  const dbPromise = openDB('maplibre-tile-cache', 1, {
+    upgrade(db) {
+      db.createObjectStore('tiles');
+    },
+  });
+
+  async function getTile(z, x, y) {
+    const db = await dbPromise;
+    return await db.get('tiles', `${z}/${x}/${y}`);
+  }
+
+  async function putTile(z, x, y, data) {
+    const db = await dbPromise;
+    await db.put('tiles', data, `${z}/${x}/${y}`);
+  }
+
+  // ---- 2️⃣  Register cache:// protocol ----
+  import maplibregl from 'https://unpkg.com/maplibre-gl@4.0.0/dist/maplibre-gl.esm.js';
+
+  maplibregl.addProtocol('cache', async ({ url }) => {
+    const path = url.replace(/^cache:\/\//, '').replace(/^\/+/, '');
+    const m = path.match(/^tiles\/(\d+)\/(\d+)\/(\d+)$/);
+    if (!m) {
+      return { data: null, status: 404 };
+    }
+    const [, zStr, xStr, yStr] = m;
+    const tile = await getTile(Number(zStr), Number(xStr), Number(yStr));
+    if (!tile) {
+      return { data: null, status: 404 };
+    }
+    return { data: tile.buffer, status: 200 };
+  });
+
+  // ---- 3️⃣  Create the map ----
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: {
+      version: 8,
+      sources: {
+        cached: {
+          type: 'vector',
+          url: 'cache://tiles/{z}/{x}/{y}'
+        },
+        fallback: {
+          type: 'vector',
+          url: 'https://demotiles.maplibre.org/tiles/{z}/{x}/{y}.pbf'
+        }
+      },
+      layers: [
+        {
+          id: 'water',
+          type: 'fill',
+          source: 'cached',          // try cached first
+          'source-layer': 'water',
+          paint: { 'fill-color': '#a0c8f0' }
+        },
+        // If you want a fallback layer you can add a second source
+        // { id: 'water-fallback', type: 'fill', source: 'fallback', ... }
+      ]
+    },
+    center: [0, 0],
+    zoom: 2
+  });
+
+  // ---- 4️⃣  (Optional) Prefetch a few tiles into the cache ----
+  async function prefetchDemo() {
+    const z = 2;
+    for (let x = 0; x < 4; x++) {
+      for (let y = 0; y < 4; y++) {
+        const url = `https://demotiles.maplibre.org/tiles/${z}/${x}/${y}.pbf`;
+        const resp = await fetch(url);
+        if (resp.ok) {
+          const buf = await resp.arrayBuffer();
+          await putTile(z, x, y, new Uint8Array(buf));
+        }
+      }
+    }
+    console.log('Demo tiles cached – reload the page to see them used.');
+  }
+
+  // Uncomment to run the demo pre-fetch on first load:
+  // prefetchDemo();
+</script>
+</body>
+</html>
+",PASS,1.00,,All assertions passed,
