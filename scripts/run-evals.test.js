@@ -26,6 +26,7 @@ import {
   planRun,
   rateLimitWaits,
   reserveAfter,
+  runBaselineRound,
   runEvals,
   shardOf,
   shouldRetry,
@@ -34,6 +35,7 @@ import {
   SIGKILL_AFTER_MS,
   withoutUnwrittenSkills
 } from './run-evals.js';
+import { roundOf } from './lib/baselines.js';
 import { recordedInputs } from './lib/eval-inputs.js';
 import { listEvalConfigs } from './lib/eval-verdicts.js';
 
@@ -370,6 +372,20 @@ describe('reserveAfter', () => {
         tokensPerMinute: 120
       }),
       2 * 30000
+    );
+  });
+
+  it('holds a baseline config to its first pass, as runEvals admits it', () => {
+    // b's first pass (300) fits in 400 where its re-runs (780) would not.
+    assert.equal(
+      reserveAfter({
+        rest: ['b.yaml', 'c.yaml'],
+        costs,
+        tokensLeft: 400,
+        tokensPerMinute: 120,
+        baseline: true
+      }),
+      3 * 60000 + 2 * 30000
     );
   });
 });
@@ -1644,6 +1660,13 @@ describe('dayCost', () => {
       30000 + 4 * 7900
     );
   });
+
+  it('is the first pass alone for a baseline run, which never re-runs', () => {
+    assert.equal(
+      dayCost({ firstPass: 30000, largest: 7900 }, { baseline: true }),
+      30000
+    );
+  });
 });
 
 describe('costsOf', () => {
@@ -1666,6 +1689,152 @@ describe('costsOf', () => {
       () => costsOf(['evals/prompts/maplibre-unwritten.yaml'], { limits }),
       /ENOENT/
     );
+  });
+
+  it('sizes a baseline run with the skill withheld and the cap the skill leaves', () => {
+    const config = 'evals/prompts/maplibre-tile-sources.yaml';
+    const withSkill = costsOf([config], { limits }).get(config);
+    const withheld = costsOf([config], { limits, withheld: true }).get(config);
+    assert.equal(withheld.requests, withSkill.requests);
+    assert.ok(withheld.largest < withSkill.largest);
+    assert.ok(withheld.firstPass < withSkill.firstPass);
+  });
+});
+
+describe('runBaselineRound', () => {
+  // What scripts/baseline-issue.js reads in the publish job.
+  const roundOnDisk = (dir) => {
+    const summary = JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8'));
+    return roundOf(summary, (skill) =>
+      readFileSync(join(dir, `${summary.name}-${skill}.json`), 'utf8')
+    );
+  };
+  const roundRow = (description, failureReason, testIdx) => ({
+    testCase: { description },
+    description,
+    failureReason,
+    success: failureReason === 0,
+    testIdx
+  });
+
+  it('runs each config with its skill withheld under the baseline name, and records its cut candidates', async () => {
+    const { resultsDir, workDir } = workspace();
+    const roundDir = join(workDir, 'baseline');
+    const ran = [];
+    const spawn = async (command, args) => {
+      ran.push(args);
+      const at = args.indexOf('--output');
+      writeFileSync(args[at + 1], 'Description,Status\n');
+      writeFileSync(
+        args[at + 2],
+        sidecar([
+          roundRow('explicit — one', 0, 0),
+          roundRow('implicit — two', 1, 1),
+          roundRow('negative — three', 0, 2)
+        ])
+      );
+      return { exitCode: 100, durationMs: 1000 };
+    };
+
+    const { summary, round } = await runBaselineRound({
+      configs: ['evals/prompts/maplibre-cartography.yaml'],
+      date: '2026-12-03',
+      workDir: roundDir,
+      generator: 'next-pinned-generator',
+      resultsDir,
+      budgetMinutes: 240,
+      spawn,
+      log: () => {}
+    });
+
+    assert.ok(ran[0].includes('injectSkill=false'));
+    assert.equal(summary.name, 'baseline-2026-12-03');
+    assert.deepEqual(round.configs, [
+      { skill: 'maplibre-cartography', candidates: ['explicit — one'] }
+    ]);
+    assert.equal(round.generator, 'next-pinned-generator');
+    assert.equal(round.date, '2026-12-03');
+    // The publish job reads the same round from what the run left on disk.
+    assert.deepEqual(roundOnDisk(roundDir), round);
+    // The record names the generator, which the next run plans from.
+    assert.equal(
+      JSON.parse(
+        readFileSync(join(resultsDir, 'baseline-2026-12-03.json'), 'utf8')
+      ).generator,
+      'next-pinned-generator'
+    );
+    // Its verdicts stay in its own dir, away from the status sync.
+    assert.equal(
+      readFileSync(join(roundDir, 'verdicts.txt'), 'utf8'),
+      'maplibre-cartography:fail\n'
+    );
+  });
+
+  it('counts only the first pass against the day, since a baseline never re-runs', async () => {
+    const { resultsDir, workDir } = workspace();
+    const ran = [];
+    const spawn = async (command, args) => {
+      ran.push(args);
+      const at = args.indexOf('--output');
+      writeFileSync(args[at + 1], 'Description,Status\n');
+      writeFileSync(args[at + 2], sidecar([roundRow('explicit — one', 1, 0)]));
+      return { exitCode: 100, durationMs: 1000 };
+    };
+    const config = 'evals/prompts/maplibre-cartography.yaml';
+    // With its re-runs it could spend 1,000 + 2 x 2 x 500 = 3,000.
+    const costs = new Map([
+      [config, { firstPass: 1000, largest: 500, requests: 2 }]
+    ]);
+
+    const { summary } = await runBaselineRound({
+      configs: [config],
+      date: '2026-12-03',
+      workDir,
+      generator: 'next-pinned-generator',
+      resultsDir,
+      budgetMinutes: 240,
+      costs,
+      tokensPerDay: 2000,
+      spawn,
+      log: () => {}
+    });
+
+    assert.equal(ran.length, 1);
+    assert.deepEqual(summary.day.waiting, []);
+  });
+
+  it('leaves the candidates of each config it graded when cut short', async () => {
+    const { resultsDir, workDir } = workspace();
+    let calls = 0;
+    const spawn = async (command, args) => {
+      calls += 1;
+      if (calls > 1) throw new Error('runner lost');
+      const at = args.indexOf('--output');
+      writeFileSync(args[at + 1], 'Description,Status\n');
+      writeFileSync(args[at + 2], sidecar([roundRow('explicit — one', 0, 0)]));
+      return { exitCode: 0, durationMs: 1000 };
+    };
+
+    await assert.rejects(
+      runBaselineRound({
+        configs: [
+          'evals/prompts/maplibre-cartography.yaml',
+          'evals/prompts/maplibre-terrain-rendering.yaml'
+        ],
+        date: '2026-12-03',
+        workDir,
+        generator: 'next-pinned-generator',
+        resultsDir,
+        budgetMinutes: 240,
+        spawn,
+        log: () => {}
+      }),
+      /runner lost/
+    );
+
+    assert.deepEqual(roundOnDisk(workDir).configs, [
+      { skill: 'maplibre-cartography', candidates: ['explicit — one'] }
+    ]);
   });
 });
 
@@ -1817,6 +1986,37 @@ describe('runEvals pacing and bounds', () => {
         [60000, 10 * 60000]
       ]
     );
+  });
+
+  it('keeps the time of a later baseline config that the day holds', async () => {
+    const { resultsDir, workDir } = workspace();
+    const bounds = [];
+    const spawn = async (command, args, { env }) => {
+      bounds.push(Number(env.PROMPTFOO_MAX_EVAL_TIME_MS));
+      writeFileSync(args[args.indexOf('--output') + 2], sidecar([row(0)]));
+      return { exitCode: 0, durationMs: 1000 };
+    };
+
+    await runEvals({
+      configs: ['evals/prompts/a.yaml', 'evals/prompts/b.yaml'],
+      name: 'baseline-2026-12-11',
+      baseline: true,
+      resultsDir,
+      workDir,
+      budgetMinutes: 10,
+      limits: { tokensPerMinute: 120, templateTokens: 10, measured: true },
+      costs: new Map([
+        ['evals/prompts/a.yaml', { firstPass: 100, largest: 60, requests: 2 }],
+        ['evals/prompts/b.yaml', { firstPass: 300, largest: 120, requests: 3 }]
+      ]),
+      // After a, the day holds b's first pass (300) but not its re-runs (780).
+      tokensPerDay: 500,
+      spawn,
+      now: () => 0,
+      log: () => {}
+    });
+
+    assert.deepEqual(bounds, [10 * 60000 - 3 * 60000, 10 * 60000]);
   });
 
   it("names the rate-limit waits a child's debug log records, in the run log and the summary", async () => {
