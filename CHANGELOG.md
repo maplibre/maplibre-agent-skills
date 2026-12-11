@@ -13,6 +13,7 @@ Notable changes to this repo's skills and tooling. Loosely follows [Keep a Chang
 
 ### Internal
 
+- eval runner: Groq's limits, daily refusal, and daily budget come from a provider module picked by the generator pin, and a pin with no module stops the run ([#240](https://github.com/maplibre/maplibre-agent-skills/pull/240))
 - `eval.yml`: after a generator pin change, the scheduled run grades each config's baseline under the new pin with what the day has left, and opens an issue listing the tests that pass without the skill as cut candidates ([#223](https://github.com/maplibre/maplibre-agent-skills/pull/223))
 
 ## [0.4.0] - 2026-11-26
