@@ -428,10 +428,10 @@ export function classificationBlock({ summary, evalResult, publish }) {
       }.`,
       ''
     );
-    const said = summary.day?.spentByGroq;
+    const said = summary.day?.generatorSpent;
     if (said) {
       lines.push(
-        `Groq refused a request for the key's daily limit (${thousands(said.used)} of ${thousands(said.tokensPerDay)} tokens used), so the run stopped starting configs.`,
+        `${said.provider} refused a request for the key's daily limit (${thousands(said.used)} of ${thousands(said.tokensPerDay)} tokens used), so the run stopped starting configs.`,
         ''
       );
     }

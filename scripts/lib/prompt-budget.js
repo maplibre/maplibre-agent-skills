@@ -86,17 +86,6 @@ export function passCost(sizes) {
 }
 
 /**
- * A whole-number setting of eval.yml's "Run evals" step, such as
- * `EVAL_TOKENS_PER_DAY: 200000`, or null when the workflow does not set it.
- */
-export function workflowSetting(workflowText, name) {
-  const match = new RegExp(`^\\s+${name}:\\s*(\\d+)\\s*$`, 'm').exec(
-    workflowText
-  );
-  return match ? Number(match[1]) : null;
-}
-
-/**
  * Every test of one eval config file, rendered as the eval renders it, and
  * sized, with the skill files the config names that are not written yet. Such
  * a config is a rubric round, run at baseline until its skill exists, so its
