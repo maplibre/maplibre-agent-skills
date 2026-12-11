@@ -156,7 +156,7 @@ The [pmtiles CLI](https://docs.protomaps.com/pmtiles/cli) is the official comman
 
 **Why install and use it:**
 
-- **Convert MBTiles to PMTiles** — Many tools (tippecanoe, GDAL, martin-cp) output MBTiles. One command turns any .mbtiles file into a .pmtiles file: `pmtiles convert in.mbtiles out.pmtiles`. This is often the simplest way to get PMTiles when your pipeline already produces MBTiles.
+- **Convert MBTiles to PMTiles** — Many tools (tippecanoe, GDAL, `martin cp`) output MBTiles. One command turns any .mbtiles file into a .pmtiles file: `pmtiles convert in.mbtiles out.pmtiles`. This is often the simplest way to get PMTiles when your pipeline already produces MBTiles.
 - **Inspect and verify archives** — `pmtiles show <file>` prints the header (tile type, bounds, zoom range, tile counts, compression) and a metadata summary; `pmtiles show <file> --metadata` prints the full metadata JSON, which lists the layer names; `pmtiles verify <file>` checks the archive structure. Run `show --metadata` and `verify` before uploading.
 - **Extract subsets** — `pmtiles extract` creates a smaller .pmtiles file from an existing one (e.g. by bounding box or zoom range), so you can ship a region or a limited zoom band without regenerating from source.
 
