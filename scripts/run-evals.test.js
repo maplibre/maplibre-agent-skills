@@ -373,6 +373,20 @@ describe('reserveAfter', () => {
       2 * 30000
     );
   });
+
+  it('holds a baseline config to its first pass, as runEvals admits it', () => {
+    // b's first pass (300) fits in 400 where its re-runs (780) would not.
+    assert.equal(
+      reserveAfter({
+        rest: ['b.yaml', 'c.yaml'],
+        costs,
+        tokensLeft: 400,
+        tokensPerMinute: 120,
+        baseline: true
+      }),
+      3 * 60000 + 2 * 30000
+    );
+  });
 });
 
 describe('rateLimitWaits', () => {
@@ -1645,6 +1659,13 @@ describe('dayCost', () => {
       30000 + 4 * 7900
     );
   });
+
+  it('is the first pass alone for a baseline run, which never re-runs', () => {
+    assert.equal(
+      dayCost({ firstPass: 30000, largest: 7900 }, { baseline: true }),
+      30000
+    );
+  });
 });
 
 describe('costsOf', () => {
@@ -1923,6 +1944,37 @@ describe('runEvals pacing and bounds', () => {
         [60000, 10 * 60000]
       ]
     );
+  });
+
+  it('keeps the time of a later baseline config that the day holds', async () => {
+    const { resultsDir, workDir } = workspace();
+    const bounds = [];
+    const spawn = async (command, args, { env }) => {
+      bounds.push(Number(env.PROMPTFOO_MAX_EVAL_TIME_MS));
+      writeFileSync(args[args.indexOf('--output') + 2], sidecar([row(0)]));
+      return { exitCode: 0, durationMs: 1000 };
+    };
+
+    await runEvals({
+      configs: ['evals/prompts/a.yaml', 'evals/prompts/b.yaml'],
+      name: 'baseline-2026-12-11',
+      baseline: true,
+      resultsDir,
+      workDir,
+      budgetMinutes: 10,
+      limits: { tokensPerMinute: 120, templateTokens: 10, measured: true },
+      costs: new Map([
+        ['evals/prompts/a.yaml', { firstPass: 100, largest: 60, requests: 2 }],
+        ['evals/prompts/b.yaml', { firstPass: 300, largest: 120, requests: 3 }]
+      ]),
+      // After a, the day holds b's first pass (300) but not its re-runs (780).
+      tokensPerDay: 500,
+      spawn,
+      now: () => 0,
+      log: () => {}
+    });
+
+    assert.deepEqual(bounds, [10 * 60000 - 3 * 60000, 10 * 60000]);
   });
 
   it("names the rate-limit waits a child's debug log records, in the run log and the summary", async () => {

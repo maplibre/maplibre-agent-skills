@@ -426,12 +426,18 @@ export function paceMs({ largest, tokensPerMinute }) {
  * The least time the configs in `rest` need at their pace, counting only those
  * that `tokensLeft` holds when taken as `runEvals` takes them.
  */
-export function reserveAfter({ rest, costs, tokensLeft, tokensPerMinute }) {
+export function reserveAfter({
+  rest,
+  costs,
+  tokensLeft,
+  tokensPerMinute,
+  baseline = false
+}) {
   let reserve = 0;
   for (const config of rest) {
     const cost = costs?.get(config);
     if (!cost) continue;
-    const need = dayCost(cost);
+    const need = dayCost(cost, { baseline });
     if (need > tokensLeft) continue;
     tokensLeft -= need;
     reserve +=
@@ -520,8 +526,12 @@ export function shouldRetry({ baseline = false, killed = false, verdict }) {
   return down > 0 && down <= MAX_RETRIED_TESTS;
 }
 
-/** The most generator tokens one config can spend, re-runs included. */
-export function dayCost(cost) {
+/**
+ * The most generator tokens one config can spend: its first pass and every
+ * allowed re-run, which a baseline run never makes.
+ */
+export function dayCost(cost, { baseline = false } = {}) {
+  if (baseline) return cost.firstPass;
   return cost.firstPass + MAX_RETRIED_TESTS * RETRY_REPEATS * cost.largest;
 }
 
@@ -912,8 +922,7 @@ export async function runEvals({
     const skill = skillOf(config);
     // A config the day cannot hold waits, and is first in line tomorrow.
     const cost = costs?.get(config) ?? null;
-    // A baseline run never re-runs a test, so its first pass is its worst case.
-    const need = cost ? (baseline ? cost.firstPass : dayCost(cost)) : 0;
+    const need = cost ? dayCost(cost, { baseline }) : 0;
     if (summary.day.spentByGroq || summary.day.judgeSpent) {
       log(`${skill}: waits for another day, which a provider says is spent.`);
       summary.day.waiting.push(skill);
@@ -942,7 +951,8 @@ export async function runEvals({
           rest: configs.slice(index + 1),
           costs,
           tokensLeft: tokensPerDay - summary.day.spent - need,
-          tokensPerMinute: limits.tokensPerMinute
+          tokensPerMinute: limits.tokensPerMinute,
+          baseline
         })
       : 0;
     const bound = boundFor({
@@ -1431,7 +1441,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       console.log('\nThen the baseline round, on what the day has left:');
       for (const config of roundOrder) {
         console.log(
-          `${skillOf(config)}: may need ${roundCosts.get(config).firstPass} generator tokens.`
+          `${skillOf(config)}: may need ${dayCost(roundCosts.get(config), { baseline: true })} generator tokens.`
         );
       }
       console.log(
