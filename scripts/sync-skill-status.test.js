@@ -229,13 +229,13 @@ describe('expectedSkillsFor', () => {
       expectedSkillsFor(join(unreadable, 'verdicts.txt')),
       everyConfig
     );
-    const empty = runDir({
+  });
+
+  it('expects no skill from an empty plan, as on a day only the baseline round runs', () => {
+    const dir = runDir({
       'verdicts.txt': '',
       'summary.json': JSON.stringify({ planned: [] })
     });
-    assert.deepEqual(
-      expectedSkillsFor(join(empty, 'verdicts.txt')),
-      everyConfig
-    );
+    assert.deepEqual(expectedSkillsFor(join(dir, 'verdicts.txt')), []);
   });
 });

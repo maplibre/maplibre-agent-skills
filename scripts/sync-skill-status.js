@@ -93,7 +93,6 @@ export function expectedSkillsFor(verdictsPath) {
     );
     if (
       Array.isArray(summary.planned) &&
-      summary.planned.length > 0 &&
       summary.planned.every((skill) => typeof skill === 'string')
     ) {
       return summary.planned;
