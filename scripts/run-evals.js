@@ -31,9 +31,9 @@
  *   --work-dir <d>       where the sidecars, verdicts, and summary go
  *   --config-dir <d>     where the eval configs live (default evals/prompts)
  *
- * Env: EVAL_BUDGET_MINUTES, EVAL_WORK_DIR, EVAL_TOKENS_PER_DAY,
- * EVAL_REGRADE_DAYS, EVAL_BASELINES, EVAL_SHARD, INPUT_CONFIGS, INPUT_BASELINE,
- * GROQ_API_KEY.
+ * Env: EVAL_BUDGET_MINUTES, EVAL_WORK_DIR, EVAL_REGRADE_DAYS, EVAL_BASELINES,
+ * EVAL_SHARD, INPUT_CONFIGS, INPUT_BASELINE, and the API key the generator's
+ * provider module names (scripts/lib/providers.js).
  * The workflow sets the budget and the plan's settings in YAML so they are
  * visible and tunable there; the defaults here match, except that a run with
  * no EVAL_REGRADE_DAYS grades only what changed.
@@ -61,7 +61,7 @@ import {
   waitsLine
 } from './lib/eval-verdicts.js';
 import { setOutputs } from './lib/github-output.js';
-import { countTokens, limitsFrom } from '../evals/prompts/lib/request-size.mjs';
+import { limitsFrom } from '../evals/prompts/lib/request-size.mjs';
 import {
   changedInputs,
   harnessOf,
@@ -76,12 +76,10 @@ import {
   roundOf
 } from './lib/baselines.js';
 import { passCost, sizeConfig } from './lib/prompt-budget.js';
+import { generatorPin, providerFor } from './lib/providers.js';
 import { lastGraded } from './lib/results-history.js';
 
 const BUDGET_MINUTES_DEFAULT = 240;
-
-// The Groq key's daily tokens: its free tier's limit, which no header reports.
-const TOKENS_PER_DAY_DEFAULT = 200000;
 
 // How many more times a test that did not pass runs. A failure stands
 // whatever the re-runs say.
@@ -219,18 +217,6 @@ export function childEnv({ boundMs, env = process.env, logDir = null }) {
   };
 }
 
-/** Limit and usage from the last tokens-per-day refusal in `text`, or null. */
-export function dayRefusal(text) {
-  const all = [
-    ...String(text ?? '').matchAll(
-      /tokens per day \(TPD\): Limit (\d+), Used (\d+)/g
-    )
-  ];
-  if (all.length === 0) return null;
-  const [, limit, used] = all.at(-1);
-  return { tokensPerDay: Number(limit), used: Number(used) };
-}
-
 /** The rate-limit waits a debug log records: count and total ms by host. */
 export function rateLimitWaits(text) {
   const waits = new Map();
@@ -262,72 +248,6 @@ function readDebugLogs(dir) {
       .join('\n');
   } catch {
     return '';
-  }
-}
-
-const GROQ_CHAT = 'https://api.groq.com/openai/v1/chat/completions';
-const PROBE = [
-  { role: 'system', content: 'x' },
-  { role: 'user', content: 'y' }
-];
-
-/** One minimal request to the pinned Groq model, or null when none can be made. */
-async function probe({ pin, apiKey, fetch }) {
-  if (!pin?.startsWith('groq:') || !apiKey) return null;
-  try {
-    return await fetch(GROQ_CHAT, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        model: pin.slice('groq:'.length),
-        messages: PROBE,
-        max_completion_tokens: 1,
-        temperature: 0
-      })
-    });
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Groq's tokens per minute and chat template size, measured with one minimal
- * request; null when the pin is not a Groq model or nothing usable comes back.
- */
-export async function measureLimits({
-  pin,
-  apiKey,
-  fetch = globalThis.fetch,
-  count = countTokens
-}) {
-  const response = await probe({ pin, apiKey, fetch });
-  if (!response?.ok) return null;
-  try {
-    const tokensPerMinute = Number(
-      response.headers.get('x-ratelimit-limit-tokens')
-    );
-    const usage = (await response.json())?.usage;
-    const templateTokens =
-      usage?.prompt_tokens -
-      PROBE.reduce((total, message) => total + count(message.content), 0);
-    if (!(tokensPerMinute > 0) || !(templateTokens >= 0)) return null;
-    return { tokensPerMinute, templateTokens };
-  } catch {
-    return null;
-  }
-}
-
-/** Groq's refusal of a minimal request for tokens per day, or null. */
-export async function daySpent({ pin, apiKey, fetch = globalThis.fetch }) {
-  const response = await probe({ pin, apiKey, fetch });
-  if (response?.status !== 429) return null;
-  try {
-    return dayRefusal(await response.text());
-  } catch {
-    return null;
   }
 }
 
@@ -417,7 +337,7 @@ function googleMessage(text) {
   return String(text ?? '').slice(0, 500);
 }
 
-/** Request spacing that keeps a config under Groq's per-minute limit. */
+/** Request spacing that keeps a config under the generator's per-minute limit. */
 export function paceMs({ largest, tokensPerMinute }) {
   return Math.ceil((60000 * largest) / tokensPerMinute);
 }
@@ -851,7 +771,8 @@ export async function runEvals({
   budgetMinutes = BUDGET_MINUTES_DEFAULT,
   limits = null,
   costs = null,
-  tokensPerDay = TOKENS_PER_DAY_DEFAULT,
+  provider = null,
+  tokensPerDay = provider?.tokensPerDay ?? Infinity,
   logsDir = null,
   generator = null,
   judge = null,
@@ -923,7 +844,7 @@ export async function runEvals({
     // A config the day cannot hold waits, and is first in line tomorrow.
     const cost = costs?.get(config) ?? null;
     const need = cost ? dayCost(cost, { baseline }) : 0;
-    if (summary.day.spentByGroq || summary.day.judgeSpent) {
+    if (summary.day.generatorSpent || summary.day.judgeSpent) {
       log(`${skill}: waits for another day, which a provider says is spent.`);
       summary.day.waiting.push(skill);
       writeFileSync(summaryPath, JSON.stringify(summary, null, 2) + '\n');
@@ -1023,7 +944,7 @@ export async function runEvals({
       const waits = rateLimitWaits(debugLog);
       if (waits.length > 0) log(`  rate-limit waits: ${waitsLine(waits)}`);
       // Neither provider takes a re-run once it has refused for the day.
-      refused = logsDir && dayRefusal(debugLog);
+      refused = logsDir && provider?.dayRefusal(debugLog);
       await checkJudge(verdict, waits);
       if (
         shouldRetry({ baseline, killed: outcome.killed === true, verdict }) &&
@@ -1066,7 +987,7 @@ export async function runEvals({
         if (retryWaits.length > 0) {
           log(`  rate-limit waits in the re-run: ${waitsLine(retryWaits)}`);
         }
-        refused = refused || (logsDir && dayRefusal(retryLog));
+        refused = refused || (logsDir && provider?.dayRefusal(retryLog));
         await checkJudge(verdict, retryWaits);
         retry = {
           exitCode: retryOutcome.exitCode ?? null,
@@ -1083,12 +1004,13 @@ export async function runEvals({
         }
       }
 
-      // Groq may refuse a request for a daily limit lower than the configured
-      // one, or for tokens spent elsewhere today; then no further config starts.
+      // The provider may refuse a request for a daily limit lower than the
+      // configured one, or for tokens spent elsewhere today; then no further
+      // config starts.
       if (refused) {
-        summary.day.spentByGroq = refused;
+        summary.day.generatorSpent = { provider: provider.name, ...refused };
         log(
-          `Groq refused a request for the key's daily limit (${refused.used} of ${refused.tokensPerDay} tokens used); the rest wait for another day.`
+          `${provider.name} refused a request for the key's daily limit (${refused.used} of ${refused.tokensPerDay} tokens used); the rest wait for another day.`
         );
       }
       // A config the day cut off is an `error` that does not fail the run.
@@ -1222,6 +1144,14 @@ function headCommit() {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const args = parseArgs(process.argv.slice(2));
+  const pin = generatorPin();
+  let provider;
+  try {
+    provider = providerFor(pin);
+  } catch (error) {
+    console.error(`::error::${error.message}`);
+    process.exit(1);
+  }
   const configDir = args.configDir ?? 'evals/prompts';
   const fromInput = (process.env.INPUT_CONFIGS ?? '')
     .split(/\s+/)
@@ -1360,9 +1290,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       : configs;
 
   // The baselines a generator pin change left due, on scheduled runs.
-  const pin = /^id:\s*(\S+)/m.exec(
-    readFileSync('evals/prompts/lib/providers.yaml', 'utf8')
-  )?.[1];
   const readResult = (fileName) =>
     readFileSync(join(resultsDir, fileName), 'utf8');
   const baselinePlan =
@@ -1389,7 +1316,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 
   const measured = args.dryRun
     ? null
-    : await measureLimits({ pin, apiKey: process.env.GROQ_API_KEY });
+    : await provider.measureLimits({
+        pin,
+        apiKey: process.env[provider.apiKeyEnv]
+      });
   const limits = measured ?? limitsFrom({});
   console.log(
     measured
@@ -1398,9 +1328,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   );
 
   // runEvals runs, in this order, each config whose worst case the day holds.
-  const tokensPerDay = Number(
-    process.env.EVAL_TOKENS_PER_DAY || TOKENS_PER_DAY_DEFAULT
-  );
+  const { tokensPerDay } = provider;
   const costs = costsOf(order, { limits });
   const roundCosts = costsOf(roundOrder, { limits, withheld: true });
   const roundName = runName(today, true);
@@ -1453,11 +1381,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   // today or by a limit lower than configured: then every config waits.
   const spentAtStart =
     measured === null
-      ? await daySpent({ pin, apiKey: process.env.GROQ_API_KEY })
+      ? await provider.daySpent({
+          pin,
+          apiKey: process.env[provider.apiKeyEnv]
+        })
       : null;
   if (spentAtStart) {
     console.log(
-      `Groq says the key's day is already spent (${spentAtStart.used} of ${spentAtStart.tokensPerDay} tokens); every config waits for another day.`
+      `${provider.name} says the key's day is already spent (${spentAtStart.used} of ${spentAtStart.tokensPerDay} tokens); every config waits for another day.`
     );
     setOutputs({ ran: 'false' });
     process.exit(0);
@@ -1479,6 +1410,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     budgetMinutes,
     limits: { ...limits, measured: measured !== null },
     costs,
+    provider,
     tokensPerDay,
     // Beside the work dir, not in it: the work dir is uploaded as an artifact,
     // and these logs hold every request and response in full.
@@ -1491,7 +1423,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 
   let roundPlanned = 0;
   if (roundOrder.length > 0) {
-    if (summary.day.spentByGroq || summary.day.judgeSpent) {
+    if (summary.day.generatorSpent || summary.day.judgeSpent) {
       console.log(
         'The baseline round waits for another day, which a provider says is spent.'
       );
@@ -1509,6 +1441,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         ),
         limits: { ...limits, measured: measured !== null },
         costs: roundCosts,
+        provider,
         tokensPerDay: Math.max(0, tokensPerDay - summary.day.spent),
         logsDir: `${workDir}-logs`,
         judge,

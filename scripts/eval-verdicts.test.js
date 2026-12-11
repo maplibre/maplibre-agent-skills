@@ -873,7 +873,7 @@ describe('classificationBlock', () => {
         tokensPerDay: 200000,
         spent: 151000,
         waiting: ['maplibre-sprites-icons'],
-        spentByGroq: { tokensPerDay: 150000, used: 149990 }
+        generatorSpent: { provider: 'Groq', tokensPerDay: 150000, used: 149990 }
       }
     };
     const block = classificationBlock({
@@ -881,7 +881,10 @@ describe('classificationBlock', () => {
       evalResult: 'failure',
       publish: {}
     });
-    assert.match(block, /daily limit \(149,990 of 150,000 tokens used\)/);
+    assert.match(
+      block,
+      /Groq refused a request for the key's daily limit \(149,990 of 150,000 tokens used\)/
+    );
     assert.match(block, /Waiting for another day.*: maplibre-sprites-icons\./);
   });
 

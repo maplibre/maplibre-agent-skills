@@ -8,8 +8,7 @@ import {
   SKILL_PROMPT,
   passCost,
   sizeConfig,
-  sizeTests,
-  workflowSetting
+  sizeTests
 } from './lib/prompt-budget.js';
 import { countTokens } from '../evals/prompts/lib/request-size.mjs';
 
@@ -156,22 +155,5 @@ describe('passCost', () => {
       { firstPass: 21400, largest: 7900, requests: 3 }
     );
     assert.deepEqual(passCost([]), { firstPass: 0, largest: 0, requests: 0 });
-  });
-});
-
-describe('workflowSetting', () => {
-  const workflow = [
-    '        env:',
-    '          EVAL_BUDGET_MINUTES: 240',
-    '          EVAL_TOKENS_PER_DAY: 200000'
-  ].join('\n');
-
-  it('reads a whole-number setting of the Run evals step', () => {
-    assert.equal(workflowSetting(workflow, 'EVAL_TOKENS_PER_DAY'), 200000);
-    assert.equal(workflowSetting(workflow, 'EVAL_BUDGET_MINUTES'), 240);
-  });
-
-  it('says null for a setting the workflow does not have', () => {
-    assert.equal(workflowSetting(workflow, 'EVAL_TOKENS_PER_WEEK'), null);
   });
 });

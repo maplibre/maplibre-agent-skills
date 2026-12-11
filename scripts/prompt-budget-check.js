@@ -12,9 +12,9 @@
  * Below MIN_ANSWER_ROOM most answers would be cut off, so it fails: 92% of the
  * 98 answers in the October runs used more than 1,536 tokens.
  */
-import { readFileSync } from 'node:fs';
 import { listEvalConfigs, skillOf } from './lib/eval-verdicts.js';
-import { passCost, sizeConfig, workflowSetting } from './lib/prompt-budget.js';
+import { passCost, sizeConfig } from './lib/prompt-budget.js';
+import { generatorPin, providerFor } from './lib/providers.js';
 import { dayCost } from './run-evals.js';
 import { limitsFrom } from '../evals/prompts/lib/request-size.mjs';
 
@@ -80,16 +80,17 @@ for (const configPath of listEvalConfigs()) {
   }
 }
 
-// Each day's run grades the longest-waiting configs as far as
-// EVAL_TOKENS_PER_DAY holds them, so a full round takes as many days as the
+// Each day's run grades the longest-waiting configs as far as the generator
+// key's daily tokens hold them, so a full round takes as many days as the
 // configs need. Only a config too big for any one day can never be graded.
-const workflow = readFileSync('.github/workflows/eval.yml', 'utf8');
-const tokensPerDay = workflowSetting(workflow, 'EVAL_TOKENS_PER_DAY');
+let tokensPerDay = null;
+try {
+  ({ tokensPerDay } = providerFor(generatorPin()));
+} catch (error) {
+  console.error(`❌ ${error.message}`);
+}
 console.log('');
 if (tokensPerDay === null) {
-  console.error(
-    '❌ .github/workflows/eval.yml sets no EVAL_TOKENS_PER_DAY for the "Run evals" step.'
-  );
   failed = true;
 } else {
   let round = 0;
