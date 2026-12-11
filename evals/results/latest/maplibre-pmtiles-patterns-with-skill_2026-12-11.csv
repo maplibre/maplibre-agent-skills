@@ -1,0 +1,1148 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+explicit — loading a PMTiles file in MapLibre,skills/maplibre-pmtiles-patterns/SKILL.md,How do I load a .pmtiles file as a source in MapLibre GL JS?,"Below is a complete, copy-and-paste-ready recipe for loading a **single `.pmtiles` archive** (vector, raster or raster-DEM) into a MapLibre GL JS map.
+
+---
+
+## 1️⃣ Install the PMTiles helper library
+
+```bash
+npm i pmtiles          # or yarn add pmtiles
+```
+
+`pmtiles` ships a tiny protocol handler that makes `pmtiles://…` URLs work with MapLibre’s `addProtocol` API.
+
+---
+
+## 2️⃣ Register the protocol **once** (before any map is created)
+
+```js
+// src/pmtiles-setup.js  (or any top-level module that runs once)
+import * as pmtiles from 'pmtiles';
+import * as maplibregl from 'maplibre-gl';
+
+// Create the protocol object
+const pmtilesProtocol = new pmtiles.Protocol();
+
+// Register it under the scheme name “pmtiles”
+maplibregl.addProtocol('pmtiles', pmtilesProtocol.tile);
+
+// Optional clean-up (e.g. in a React useEffect return)
+// maplibregl.removeProtocol('pmtiles');
+```
+
+> **Why this matters** – In MapLibre GL JS v4+ the handler must return an object `{data, cacheControl?, expires?}`.  
+> `pmtilesProtocol.tile` already contains the compatibility shim that works on v3, v4, v5 and v6, so you don’t have to write the async wrapper yourself.
+
+---
+
+## 3️⃣ Add a source that points at the archive
+
+### 3.1 Vector tiles (the most common case)
+
+```json
+{
+  ""type"": ""vector"",
+  ""url"": ""pmtiles://https://my-cdn.example.com/tiles/world.pmtiles""
+}
+```
+
+*Use `url:` – **not** `tiles:`.*  
+When the protocol sees `url:` it reads the archive header, extracts the TileJSON (including `minzoom`, `maxzoom`, `bounds`, `vector_layers`), and hands that to MapLibre. This avoids the “maxzoom = 22” default problem.
+
+### 3.2 Raster imagery
+
+```json
+{
+  ""type"": ""raster"",
+  ""url"": ""pmtiles://https://my-cdn.example.com/imagery/ortho.pmtiles"",
+  ""tileSize"": 256,
+  ""maxzoom"": 14   // optional – overrides the header if you need a different value
+}
+```
+
+### 3.3 Raster-DEM (terrain)
+
+```json
+{
+  ""type"": ""raster-dem"",
+  ""url"": ""pmtiles://https://my-cdn.example.com/elevation/terrain.pmtiles"",
+  ""encoding"": ""terrarium""   // or ""mapbox""
+}
+```
+
+---
+
+## 4️⃣ Wire the source into a style
+
+You can embed the source directly in the `style` object you pass to `new maplibregl.Map`, or you can host a full style JSON on a server and reference it with `style: 'https://…/style.json'`.  
+Below is an **inline style** that uses the vector source from step 3.1.
+
+```js
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+import './pmtiles-setup';   // <-- makes sure the protocol is registered
+
+const map = new maplibregl.Map({
+  container: 'map',          // id of the <div>
+  style: {
+    version: 8,
+    sources: {
+      // <-- our PMTiles source
+      world: {
+        type: 'vector',
+        url: 'pmtiles://https://my-cdn.example.com/tiles/world.pmtiles'
+      }
+    },
+    layers: [
+      {
+        id: 'background',
+        type: 'background',
+        paint: { 'background-color': '#f8f4f0' }
+      },
+      {
+        id: 'water',
+        type: 'fill',
+        source: 'world',
+        'source-layer': 'water',          // <-- name from the archive’s vector_layers
+        paint: { 'fill-color': '#a0c8f0' }
+      },
+      {
+        id: 'roads',
+        type: 'line',
+        source: 'world',
+        'source-layer': 'road',
+        paint: {
+          'line-color': '#777',
+          'line-width': [
+            'interpolate',
+            ['linear'],
+            ['zoom'],
+            5, 0.5,
+            12, 2,
+            16, 6
+          ]
+        }
+      },
+      // …add more layers (labels, POIs, etc.) using the same source
+    ]
+  },
+  center: [0, 0],
+  zoom: 2
+});
+```
+
+### How to find the correct `source-layer` names
+
+```bash
+pmtiles show world.pmtiles --metadata
+```
+
+The output contains a `vector_layers` array, e.g.
+
+```json
+{
+  ""vector_layers"": [
+    { ""id"": ""water"", ""fields"": { ""class"": ""String"" } },
+    { ""id"": ""road"",  ""fields"": { ""class"": ""String"", ""type"": ""String"" } },
+    …
+  ]
+}
+```  
+Use each `id` as the `""source-layer""` value in your style.
+
+---
+
+## 5️⃣ Hosting requirements (so the browser can fetch the file)
+
+| Requirement | What to do |
+|-------------|------------|
+| **HTTP Range support** | Any static host (S3, Cloudflare R2, GitHub Pages, Netlify, Vercel, etc.) that returns `Accept-Ranges: bytes`. |
+| **CORS** | The host must send `Access-Control-Allow-Origin: *` (or your domain) and allow the `Range` header. |
+| **Cache headers** | Because the file never changes, set a long max-age, e.g. `Cache-Control: public, max-age=31536000`. |
+| **File size limits** | GitHub Pages caps at 100 MiB; other providers usually allow several GB. Split into multiple archives if you exceed the limit. |
+
+---
+
+## 6️⃣ Common pitfalls & how to fix them
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| **Blank vector tiles** (no features) | Used `tiles: ['pmtiles://…/{z}/{x}/{y}']` instead of `url:` | Switch to `url:` so the protocol can read the header and supply the correct TileJSON. |
+| **`addProtocol` callback error** (MapLibre v4+) | Used old v3 signature (`(params, callback)`) | Use the v4-compatible handler (`pmtilesProtocol.tile`) or write an async handler that returns `{data}`. |
+| **CORS error** | Host does not send `Access-Control-Allow-Origin` or `Access-Control-Allow-Headers: Range` | Add those headers in your bucket/ CDN configuration. |
+| **404 on tile request** | The archive URL is wrong, or the host blocks `Range` requests | Verify the URL works in a browser (you should be able to download a few KB of the file). |
+| **Wrong zoom range** | You manually set `maxzoom` in the style, overriding the archive header | Remove the explicit `maxzoom` (or set it to the same value as the archive). |
+| **Large file never loads** | The host gzips the whole `.pmtiles` file, breaking byte-range offsets | Disable whole-file gzip/compression on the static host; the file should be served **as-is** (the tiles inside are already compressed). |
+
+---
+
+## 7️⃣ Quick “one-liner” for a vanilla HTML page
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>PMTiles demo</title>
+  <link href=""https://unpkg.com/maplibre-gl@4.2.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <style>#map {position:absolute;top:0;bottom:0;width:100%;}</style>
+</head>
+<body>
+<div id=""map""></div>
+
+<script type=""module"">
+  import * as maplibregl from 'https://unpkg.com/maplibre-gl@4.2.0/dist/maplibre-gl.js';
+  import * as pmtiles from 'https://cdn.jsdelivr.net/npm/pmtiles@3.0.0/dist/index.min.js';
+
+  // 1️⃣ Register protocol
+  const protocol = new pmtiles.Protocol();
+  maplibregl.addProtocol('pmtiles', protocol.tile);
+
+  // 2️⃣ Create map
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: {
+      version: 8,
+      sources: {
+        world: {
+          type: 'vector',
+          url: 'pmtiles://https://example.com/world.pmtiles'
+        }
+      },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#f8f4f0' } },
+        {
+          id: 'water',
+          type: 'fill',
+          source: 'world',
+          'source-layer': 'water',
+          paint: { 'fill-color': '#a0c8f0' }
+        }
+        // …more layers as needed
+      ]
+    },
+    center: [0, 0],
+    zoom: 2
+  });
+</script>
+</body>
+</html>
+```
+
+Open the page in a browser and you should see the vector data rendered from the single `.pmtiles` file.
+
+---
+
+## 8️⃣ TL;DR checklist
+
+1. `npm i pmtiles` (or load via CDN).  
+2. `maplibregl.addProtocol('pmtiles', new pmtiles.Protocol().tile);` **once**.  
+3. In the style, use a **vector / raster / raster-dem** source with `url: 'pmtiles://https://…/myfile.pmtiles'`.  
+4. Reference layers with `""source-layer"": ""<id from vector_layers>""`.  
+5. Host the file on any static server that supports **Range** and **CORS**.  
+6. Set long cache headers; optionally put the file behind a CDN.
+
+That’s it—your MapLibre map now reads tiles directly from a single, static `.pmtiles` archive, with zero tile-server infrastructure required. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — serverless tile hosting on GitHub Pages,skills/maplibre-pmtiles-patterns/SKILL.md,"I want to host map tiles on GitHub Pages without running any backend. Is that possible with MapLibre GL JS?
+","**Yes – you can serve map tiles from a plain GitHub Pages site with no server-side code at all.**  
+The trick is to put the tiles into a **PMTiles** archive (a single `.pmtiles` file) and let the browser fetch the needed byte ranges with ordinary HTTP `Range` requests.  
+
+Below is a complete “cook-book” that walks you from tile creation → repository upload → MapLibre GL JS usage, plus the gotchas that are specific to GitHub Pages.
+
+---
+
+## 1. Why PMTiles is the right fit for static hosts
+
+| Feature | What it means for GitHub Pages |
+|---------|--------------------------------|
+| **Single file per map** | One `.pmtiles` file contains the whole pyramid (all zoom levels) and all vector/raster layers. No directory of `{z}/{x}/{y}.pbf` files to upload. |
+| **HTTP Range requests** | The client asks only for the byte range that holds the tile it needs. GitHub Pages (served by the `github.io` CDN) supports `Range` headers out of the box. |
+| **No server logic** | No Node, Go, or Python process required – just a static file in the repo. |
+| **Works with vector **and** raster** | Same protocol works for vector tiles, raster imagery, and raster-DEM (terrain). |
+| **Cache-friendly** | You can set long `Cache-Control` headers on the file (GitHub Pages does this automatically for immutable assets). |
+
+> **Bottom line:** As long as the host can serve byte-range requests, a PMTiles file works. GitHub Pages is one of those hosts.
+
+---
+
+## 2. Create a PMTiles archive
+
+You have three typical ways to get a `.pmtiles` file:
+
+| Tool | Input data | Output | Quick command |
+|------|------------|--------|---------------|
+| **tippecanoe** (v2.17+) | GeoJSON, CSV, FlatGeobuf | Direct PMTiles | `tippecanoe -zg -o mytiles.pmtiles data.geojson` |
+| **Planetiler** | OSM extracts (or any source you plug in) | Direct PMTiles | `java -jar planetiler.jar --download --area=monaco --output=monaco.pmtiles` |
+| **Convert from MBTiles** | Any pipeline that already gives you an `.mbtiles` file (e.g. GDAL, Martin) | PMTiles | `pmtiles convert source.mbtiles dest.pmtiles` |
+
+> **Tip:** If you already have an MBTiles file, the conversion step is the fastest way to get a PMTiles archive.
+
+### Verify the archive (optional but recommended)
+
+```bash
+pmtiles show mytiles.pmtiles --metadata   # shows bounds, min/max zoom, layer names
+pmtiles verify mytiles.pmtiles            # checks internal consistency
+```
+
+If `pmtiles verify` exits with status 0 you can be confident the file is well-formed.
+
+---
+
+## 3. Put the file into a GitHub repository
+
+1. **Create (or use) a repo** that will host your site, e.g. `username/awesome-maps`.
+2. **Add the PMTiles file**  
+   *If the file is ≤ 100 MiB* you can commit it directly.  
+   *If it is larger* you must use **Git Large File Storage (LFS)**:
+
+   ```bash
+   git lfs install
+   git lfs track ""*.pmtiles""
+   git add mytiles.pmtiles
+   git commit -m ""Add PMTiles archive""
+   git push origin main
+   ```
+
+3. **Enable GitHub Pages**  
+   * Settings → Pages → Source → `main` (or `gh-pages`) → Save.  
+   * GitHub will publish the repo at `https://username.github.io/awesome-maps/`.
+
+4. **Check the URL** – the file will be reachable at  
+
+   ```
+   https://username.github.io/awesome-maps/mytiles.pmtiles
+   ```
+
+   (If you used LFS, the URL is the same; GitHub’s LFS proxy also supports `Range`.)
+
+5. **CORS** – Because the file lives on the same origin as your page, no special CORS headers are needed. If you embed the map on a different domain, you must add `Access-Control-Allow-Origin: *` (or your domain) via a **GitHub Pages custom header** file:
+
+   - Create a file named `.github/headers` in the repo with:
+
+     ```
+     /mytiles.pmtiles
+       Access-Control-Allow-Origin: *
+       Access-Control-Allow-Headers: Range
+     ```
+
+   - Commit and push; GitHub Pages will apply the headers on the next deploy.
+
+---
+
+## 4. Wire the PMTiles file into MapLibre GL JS
+
+### 4.1 Install the PMTiles library
+
+```bash
+npm install pmtiles   # or yarn add pmtiles
+```
+
+### 4.2 Register the protocol **once** (e.g. in your app’s entry point)
+
+```js
+import * as maplibregl from 'maplibre-gl';
+import * as pmtiles from 'pmtiles';
+import 'maplibre-gl/dist/maplibre-gl.css';
+
+// Create the protocol handler (v4+ works with all recent MapLibre versions)
+const protocol = new pmtiles.Protocol();
+maplibregl.addProtocol('pmtiles', protocol.tile);
+```
+
+> **Why the `addProtocol` wrapper matters** – Since MapLibre GL JS v4 the handler must resolve to an object `{data, cacheControl?, expires?}`. `protocol.tile` already does that, so you don’t have to write any custom async code.
+
+### 4.3 Define a style that points at the archive
+
+```js
+const map = new maplibregl.Map({
+  container: 'map',
+  style: {
+    version: 8,
+    sources: {
+      // The URL can be plain HTTPS or prefixed with pmtiles:// – both work.
+      // Using the `url:` property lets the protocol read the archive header
+      // and automatically set minzoom / maxzoom.
+      mytiles: {
+        type: 'vector',
+        url: 'pmtiles://https://username.github.io/awesome-maps/mytiles.pmtiles'
+      }
+    },
+    layers: [
+      {
+        id: 'water',
+        type: 'fill',
+        source: 'mytiles',
+        'source-layer': 'water',   // name comes from the archive’s vector_layers metadata
+        paint: { 'fill-color': '#a0c8f0' }
+      },
+      {
+        id: 'roads',
+        type: 'line',
+        source: 'mytiles',
+        'source-layer': 'road',
+        paint: { 'line-color': '#777', 'line-width': 1 }
+      }
+      // …add more layers as you like
+    ]
+  },
+  center: [0, 0],
+  zoom: 2
+});
+```
+
+**Key points**
+
+* **Use `url:` not `tiles:`** – `url:` tells the PMTiles protocol to read the archive header and return a proper TileJSON (including `minzoom`/`maxzoom`). If you use `tiles: ['pmtiles://…/{z}/{x}/{y}']` MapLibre will assume a default `maxzoom: 22` and will keep requesting zoom levels that the archive does not contain, resulting in blank tiles.
+* **`source-layer` names** – Run `pmtiles show mytiles.pmtiles --metadata` to see the exact layer IDs (`vector_layers[i].id`). Those strings go into `""source-layer""` in your style.
+* **Raster or DEM** – For raster imagery change `type: 'raster'`; for terrain use `type: 'raster-dem'` and add `""encoding"": ""terrarium""` (or `""mapbox""`). Then reference the source in the style’s `terrain` property.
+
+### 4.4 Clean-up (optional)
+
+If you ever need to remove the protocol (e.g. when a single-page app is torn down):
+
+```js
+map.on('remove', () => maplibregl.removeProtocol('pmtiles'));
+```
+
+---
+
+## 5. Limitations & Work-arounds on GitHub Pages
+
+| Limitation | How to handle it |
+|------------|------------------|
+| **File size limit (100 MiB for normal commits)** | Use **Git LFS** for larger archives (up to 2 GiB per file, limited by your LFS quota). |
+| **No server-side tile generation** | PMTiles is static-only; if you need on-the-fly tiles you must run a tile server elsewhere (e.g. Martin, tileserver-gl). |
+| **CORS for cross-origin embeds** | Add a `.github/headers` file as shown above, or host the map on the same GitHub Pages domain. |
+| **Cache-control** | GitHub Pages automatically serves static assets with `Cache-Control: public, max-age=31536000` if the filename includes a hash (e.g. `mytiles.v1.pmtiles`). For a fixed name you can still set a long max-age via the same `.github/headers` file. |
+| **Maximum request-concurrency** | Browsers limit concurrent range requests (usually 6 per host). For very large maps you may want to split the dataset into several regional PMTiles files and switch sources based on map bounds. |
+
+---
+
+## 6. Full minimal example (HTML + JS)
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>PMTiles on GitHub Pages</title>
+  <link href=""https://unpkg.com/maplibre-gl@4.2.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <style>#map {position:absolute; top:0; bottom:0; width:100%;}</style>
+</head>
+<body>
+<div id=""map""></div>
+
+<script type=""module"">
+  import * as maplibregl from 'https://unpkg.com/maplibre-gl@4.2.0/dist/maplibre-gl.js';
+  import * as pmtiles from 'https://cdn.jsdelivr.net/npm/pmtiles@3.0.0/dist/index.min.js';
+
+  // Register the protocol (do this once)
+  const protocol = new pmtiles.Protocol();
+  maplibregl.addProtocol('pmtiles', protocol.tile);
+
+  // Build the map
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: {
+      version: 8,
+      sources: {
+        mytiles: {
+          type: 'vector',
+          url: 'pmtiles://https://username.github.io/awesome-maps/mytiles.pmtiles'
+        }
+      },
+      layers: [
+        {
+          id: 'water',
+          type: 'fill',
+          source: 'mytiles',
+          'source-layer': 'water',
+          paint: { 'fill-color': '#a0c8f0' }
+        },
+        {
+          id: 'roads',
+          type: 'line',
+          source: 'mytiles',
+          'source-layer': 'road',
+          paint: { 'line-color': '#777', 'line-width': 1 }
+        }
+      ]
+    },
+    center: [0, 0],
+    zoom: 2
+  });
+</script>
+</body>
+</html>
+",PASS,1.00,,All assertions passed,
+anti-pattern — addProtocol broke after upgrading to v4,skills/maplibre-pmtiles-patterns/SKILL.md,"My code uses addProtocol with a callback function to serve custom tiles, but after upgrading from MapLibre GL JS v3 to v4 it stopped working. How do I fix it?
+","## TL;DR  
+
+MapLibre GL JS v4 (and later) no longer uses the **callback-style** `addProtocol(name, (params, callback) => …)` that existed in v3.  
+The handler must now be an **async function** (or a function that returns a Promise) whose **second argument is an `AbortController`** and whose **resolved value is an object that contains a `data` property** (the raw tile bytes).  
+
+```js
+// v4+ – correct signature
+maplibregl.addProtocol('mytiles', async (params, abortController) => {
+  const response = await fetch(params.url, { signal: abortController.signal });
+  if (!response.ok) throw new Error(`Tile fetch error ${response.status}`);
+  const buffer = await response.arrayBuffer();          // ← raw tile bytes
+  return { data: buffer };                              // ← must be wrapped
+});
+```
+
+If you were doing something like this in v3:
+
+```js
+// ❌ v3 style – breaks in v4
+maplibregl.addProtocol('mytiles', (params, callback) => {
+  fetch(params.url)
+    .then(r => r.arrayBuffer())
+    .then(buf => callback(null, buf))
+    .catch(err => callback(err));
+});
+```
+
+the map will now receive **empty tiles** because MapLibre expects an object with a `data` field, not a bare `ArrayBuffer`.  
+
+The fix is simply to rewrite the handler to the new contract (or, if you are using the **PMTiles** library, just use its built-in handler – it already does the conversion for you).
+
+Below is a step-by-step guide that covers:
+
+1. **Why the change happened** – what the new API looks like.  
+2. **How to migrate a generic custom protocol** (the most common case).  
+3. **How to keep using the PMTiles library without any code change**.  
+4. **Best-practice tips** (register once, clean up on teardown, CORS/Range headers, etc.).  
+
+---
+
+## 1. What changed in `addProtocol`?
+
+| v3 (≤ 3.x) | v4 (≥ 4.0.0) |
+|-----------|--------------|
+| `addProtocol(name, (params, callback) => { … })` | `addProtocol(name, async (params, abortController) => { … })` |
+| The handler **calls** `callback(err, data?)`. | The handler **returns** a Promise that resolves to `{ data, cacheControl?, expires? }`. |
+| `params` contains `{ url, ... }`. | Same `params` object, but the second argument is now an **AbortController** (so you can abort the fetch if the map cancels the request). |
+| No required wrapper around the returned data. | **Must** return an object with a `data` property (the raw tile bytes). Returning a bare `ArrayBuffer`, `Blob`, `Response`, etc. results in an empty tile. |
+| No built-in support for cache-control metadata. | You can optionally add `cacheControl` and `expires` fields to the returned object; MapLibre will forward them to the browser cache. |
+
+> **Result of the old code in v4** – MapLibre receives a resolved value of `undefined` (because the callback is never called). It therefore creates an empty tile (`ArrayBuffer(0)`) instead of propagating the error or the real tile data.
+
+---
+
+## 2. Migrating a custom protocol (generic example)
+
+Below is a **minimal, production-ready** migration of a typical “fetch-a-tile-over-HTTP” protocol.
+
+```js
+import * as maplibregl from 'maplibre-gl';
+
+// ---------------------------------------------------
+// 1️⃣  Register the protocol *once* (e.g. at app start)
+// ---------------------------------------------------
+const protocolName = 'mytiles';
+
+maplibregl.addProtocol(protocolName, async (params, abortController) => {
+  // -------------------------------------------------
+  // 2️⃣  Build the request URL.
+  //     `params.url` already contains the full URL that
+  //     the style asked for (e.g. https://example.com/tiles/{z}/{x}/{y}.pbf)
+  // -------------------------------------------------
+  const url = params.url;
+
+  // -------------------------------------------------
+  // 3️⃣  Perform the fetch – respect abort signals.
+  // -------------------------------------------------
+  const response = await fetch(url, {
+    // Pass the AbortController's signal so MapLibre can cancel
+    // the request if the tile is no longer needed.
+    signal: abortController.signal,
+    // If you need credentials, headers, etc., add them here.
+    // credentials: 'include',
+  });
+
+  // -------------------------------------------------
+  // 4️⃣  Error handling – MapLibre will surface the error
+  //     in the console and show a missing-tile placeholder.
+  // -------------------------------------------------
+  if (!response.ok) {
+    // Throwing aborts the Promise → MapLibre treats it as a tile error.
+    throw new Error(`Tile fetch failed (${response.status} ${response.statusText})`);
+  }
+
+  // -------------------------------------------------
+  // 5️⃣  Get the raw bytes.  For vector tiles this is a
+  //     protobuf (pbf) or for raster a PNG/JPEG etc.
+  // -------------------------------------------------
+  const arrayBuffer = await response.arrayBuffer();
+
+  // -------------------------------------------------
+  // 6️⃣  Return the data wrapped in an object.
+  // -------------------------------------------------
+  return {
+    data: arrayBuffer,               // ← required
+    // Optional: forward cache headers if you want fine-grained control.
+    // cacheControl: response.headers.get('Cache-Control') ?? undefined,
+    // expires: response.headers.get('Expires') ?? undefined,
+  };
+});
+
+// ---------------------------------------------------
+// 2️⃣  Use the protocol in a style (vector example)
+// ---------------------------------------------------
+const map = new maplibregl.Map({
+  container: 'map',
+  style: {
+    version: 8,
+    sources: {
+      mySource: {
+        type: 'vector',
+        // Note the `mytiles://` prefix – it tells MapLibre to use the handler above.
+        url: 'mytiles://https://example.com/tiles/{z}/{x}/{y}.pbf'
+        // You could also use a TileJSON endpoint (`url: 'mytiles://https://example.com/tiles.json'`)
+      }
+    },
+    layers: [
+      {
+        id: 'roads',
+        type: 'line',
+        source: 'mySource',
+        'source-layer': 'road',
+        paint: { 'line-color': '#777', 'line-width': 2 }
+      }
+    ]
+  },
+  center: [0, 0],
+  zoom: 2
+});
+
+// ---------------------------------------------------
+// 3️⃣  Clean-up (optional but recommended)
+// ---------------------------------------------------
+// When the last map on the page is destroyed, you can deregister the protocol
+// to avoid memory leaks if you ever re-create maps with a different handler.
+map.on('remove', () => {
+  maplibregl.removeProtocol(protocolName);
+});
+```
+
+### What changed compared to the v3 version?
+
+| v3 code | v4 code |
+|---------|----------|
+| `callback(null, buffer)` | `return { data: buffer }` |
+| No `AbortController` argument | `abortController` is passed; you must forward its `signal` to `fetch` (or any XHR you use). |
+| Handler could be synchronous (just call `callback`) | Handler must be **async** (or return a Promise). |
+| No wrapper object required | Must wrap the raw bytes in `{ data: … }`. |
+
+If you need **cache-control** or **expires** metadata, just add those fields to the returned object (MapLibre will set the appropriate response headers on the tile request). Most simple use-cases can omit them.
+
+---
+
+## 3. Using the **PMTiles** library – no code change needed
+
+If you are serving **PMTiles** (the single-file vector/raster archive format) you probably already have something like:
+
+```js
+import * as pmtiles from 'pmtiles';
+import * as maplibregl from 'maplibre-gl';
+
+const protocol = new pmtiles.Protocol();
+maplibregl.addProtocol('pmtiles', protocol.tile);
+```
+
+### Why this still works
+
+* `pmtiles.Protocol().tile` is a **compatibility shim** that detects the signature of the MapLibre version at runtime.  
+* In v3 it behaves like the old callback-style handler; in v4+ it returns a Promise that resolves to `{ data, cacheControl?, expires? }`.  
+* Therefore **you do not need to rewrite anything** when you upgrade MapLibre – just keep the two lines above and make sure you are using **pmtiles ≥ 3.0.0** (the version that ships the v4 shim).  
+
+If you are on an older `pmtiles` (e.g. 2.x) you will see the same “blank tiles” problem because that version only implements the callback API. **Upgrade the library**:
+
+```bash
+npm install pmtiles@latest   # or yarn add pmtiles@latest
+```
+
+After the upgrade, the same registration line works for MapLibre v3, v4, v5, v6.
+
+---
+
+## 4. Full checklist for a smooth migration
+
+| ✅ What to do | 📌 Why it matters |
+|--------------|-------------------|
+| **Replace callback handlers** with an `async (params, abortController) => { … }` that returns `{ data }`. | MapLibre v4 expects a Promise-based contract. |
+| **Pass `abortController.signal`** to any `fetch`/XHR you perform. | Allows MapLibre to cancel in-flight requests (e.g., when the user pans quickly). |
+| **Wrap the raw bytes** in an object (`{ data: arrayBuffer }`). | Without the wrapper MapLibre treats the result as “no data”. |
+| **Register the protocol before any map is created** (usually in a top-level module or a root React effect). | The protocol registry is global; late registration means the first map will fall back to the default HTTP handler and fail. |
+| **If you use PMTiles**, upgrade the `pmtiles` npm package to ≥ 3.0.0. | Older versions only implement the v3 callback API. |
+| **Remove old `removeProtocol` calls** only after the map is truly gone (e.g., in a `map.on('remove')` listener). | Prevents accidental deregistration while another map still needs the protocol. |
+| **Check CORS & Range support** on the host that serves the tiles (S3, R2, GitHub Pages, etc.). | The client makes `Range` requests; the server must answer with `Accept-Ranges: bytes` and proper `Access-Control-Allow-Origin`. |
+| **Set long-term cache headers** (`Cache-Control: public, max-age=31536000`) on the `.pmtiles` file (or on the tile endpoint). | Range responses are cacheable; a CDN will serve them quickly worldwide. |
+| **Test with the devtools Network tab** – you should see a single GET for the `.pmtiles` file (or a few range requests) and **no 404s** for tile URLs. | Confirms the protocol is being used and the file is reachable. |
+| **If you still see blank tiles**, open the console and look for errors like “Tile fetch error” or “Failed to decode tile”. | Those messages usually indicate a missing `data` wrapper or a CORS problem. |
+
+---
+
+## 5. Quick “before → after” diff
+
+### Before (v3)
+
+```js
+maplibregl.addProtocol('mytiles', (params, callback) => {
+  fetch(params.url)
+    .then(r => r.arrayBuffer())
+    .then(buf => callback(null, buf))
+    .catch(err => callback(err));
+});
+```
+
+### After (v4)
+
+```js
+maplibregl.addProtocol('mytiles', async (params, abortController) => {
+  const response = await fetch(params.url, { signal: abortController.signal });
+  if (!response.ok) throw new Error(`Tile fetch error ${response.status}`);
+  const buf = await response.arrayBuffer();
+  return { data: buf };               // ← required wrapper
+});
+```
+
+*If you are using PMTiles:*
+
+```js
+import * as pmtiles from 'pmtiles';
+import * as maplibregl from 'maplibre-gl';
+
+const protocol = new pmtiles.Protocol();   // >= v3.0.0
+maplib",PASS,1.00,,All assertions passed,
+explicit — inspect a PMTiles file before deploying,skills/maplibre-pmtiles-patterns/SKILL.md,"I generated a PMTiles file and want to check what layers it contains and verify it is valid before uploading. How?
+","Below is a step-by-step checklist you can run locally to **(1) list the layer names that are inside the archive** and **(2) make sure the file is structurally sound** before you push it to S3, Cloudflare R2, GitHub Pages, etc.
+
+---
+
+## 1️⃣ Install the official **pmtiles CLI**
+
+The CLI is a single binary (no npm, no Python, no Docker-engine required).  
+
+| OS | How to get it |
+|----|----------------|
+| macOS (Intel/Apple Silicon) | `brew install pmtiles`  *(Homebrew pulls the latest release)* |
+| Linux (amd64, arm64) | Download the tarball from the GitHub releases page: <br>`curl -L https://github.com/protomaps/go-pmtiles/releases/download/v1.12.0/pmtiles-linux-amd64.tar.gz | tar xz && sudo mv pmtiles /usr/local/bin/` |
+| Windows | Grab `pmtiles-windows-amd64.exe` from the same releases page and add it to your `PATH`. |
+| Docker (any platform) | `docker run --rm -v $(pwd):/data protomaps/go-pmtiles:latest <command>` (replace `<command>` with the examples below). |
+
+> **Tip:** The current stable CLI version (as of Dec 2026) is **v1.12.0**. Newer releases add a few extra flags but the core commands (`show`, `verify`, `extract`) stay the same.
+
+---
+
+## 2️⃣ Quick sanity-check: `pmtiles show`
+
+```bash
+pmtiles show my-data.pmtiles
+```
+
+### What you’ll see
+
+```
+File: my-data.pmtiles
+  Type: vector
+  Tile format: pbf (gzip-compressed)
+  Bounds: -180.0, -85.0511, 180.0, 85.0511
+  Zoom range: 0-14
+  Tile count: 1 234 567
+  Compression: gzip
+  Metadata entries: 3
+```
+
+That output tells you the **overall envelope** (bounds, min/max zoom) and that the archive is a *vector* file. It does **not** list the individual layer names – you need the `--metadata` flag for that.
+
+---
+
+## 3️⃣ List the **vector layer names** (and their fields)
+
+```bash
+pmtiles show --metadata my-data.pmtiles
+```
+
+The `--metadata` flag prints the full JSON metadata block that lives in the archive header. Look for the `vector_layers` array – that is the authoritative source of the `source-layer` values you will use in your MapLibre style.
+
+#### Example output (pretty-printed)
+
+```json
+{
+  ""name"": ""my-data"",
+  ""format"": ""pbf"",
+  ""bounds"": [-180,-85.0511,180,85.0511],
+  ""minzoom"": 0,
+  ""maxzoom"": 14,
+  ""vector_layers"": [
+    {
+      ""id"": ""water"",
+      ""description"": ""Natural water bodies"",
+      ""fields"": {
+        ""class"": ""String"",
+        ""name"": ""String""
+      }
+    },
+    {
+      ""id"": ""roads"",
+      ""description"": ""All road categories"",
+      ""fields"": {
+        ""class"": ""String"",
+        ""type"": ""String"",
+        ""name"": ""String"",
+        ""oneway"": ""Boolean""
+      }
+    },
+    {
+      ""id"": ""buildings"",
+      ""description"": ""Footprint polygons"",
+      ""fields"": {
+        ""height"": ""Number"",
+        ""min_height"": ""Number"",
+        ""building"": ""String""
+      }
+    }
+  ]
+}
+```
+
+*Every object in `vector_layers` → the value you put in `""source-layer""` in a style layer.*  
+If the array is missing, the archive is **not a valid vector PMTiles file** (or it was built without the required metadata). In that case you need to regenerate the tiles with a tool that writes the `vector_layers` metadata (most tile generators – tippecanoe ≥ 2.17, Planetiler, etc. – do this automatically).
+
+---
+
+## 4️⃣ Verify the archive structure
+
+```bash
+pmtiles verify my-data.pmtiles
+```
+
+### Expected result
+
+```
+✔︎ Header checksum OK
+✔︎ Tile index offsets are monotonic
+✔︎ All tile offsets/lengths are within file bounds
+✔︎ Tile count matches index entries
+✔︎ No duplicate tile entries
+✔︎ Zoom range, bounds, and tile count are consistent
+```
+
+If any check fails the CLI exits with a non-zero status and prints an error line, e.g.:
+
+```
+✘ Tile offset 123456 exceeds file size 123400
+```
+
+In that case you should **re-run the generation step** (or, if you only need a subset, use `pmtiles extract` to carve out a clean slice).
+
+---
+
+## 5️⃣ (Optional) Extract a tiny preview for local debugging
+
+If you want to test the file in a browser without uploading the whole 2 GB archive, you can cut out a small region/zoom band:
+
+```bash
+pmtiles extract \
+  --bbox=-0.2,51.4,-0.1,51.5 \   # London centre (lon-lat)
+  --minzoom=12 --maxzoom=14 \
+  my-data.pmtiles \
+  london-preview.pmtiles
+```
+
+Now run `pmtiles show` on `london-preview.pmtiles` – you’ll see a dramatically smaller tile count, which is handy for quick MapLibre prototyping.
+
+---
+
+## 6️⃣ Quick “in-code” sanity check (Node / Browser)
+
+If you already have a Node project and want to double-check the layers without the CLI, the **pmtiles** library can read the metadata for you:
+
+```js
+import { PMTiles } from ""pmtiles"";
+
+async function listLayers(pmtilesUrl) {
+  const source = new PMTiles(pmtilesUrl);
+  const header = await source.getHeader();          // async, returns the JSON header
+  console.log(""Zoom range:"", header.minZoom, header.maxZoom);
+  console.log(""Layers:"", header.metadata?.vector_layers?.map(l => l.id));
+}
+
+listLayers(""https://example.com/my-data.pmtiles"");
+```
+
+*Note:* The library works with **range requests**, so you can point it at the final S3 URL even before you upload the file to a CDN. This is handy for CI pipelines that want to fail fast if the archive is malformed.
+
+---
+
+## 7️⃣ Checklist before you upload
+
+| ✅ Item | How you verify it |
+|--------|-------------------|
+| **File is a valid PMTiles archive** | `pmtiles verify my-data.pmtiles` → all ✔︎ |
+| **Layer list is present** | `pmtiles show --metadata …` → `vector_layers` array exists |
+| **Zoom range matches what you intend** | Same command → `minzoom` / `maxzoom` values |
+| **Bounds are correct** | Same command → `bounds` array |
+| **Tile count is reasonable** | `pmtiles show` → `Tile count` (compare to expected size) |
+| **CORS & Range support on the host** | After upload, run `curl -I -H ""Range: bytes=0-0"" <url>` and check for `Accept-Ranges: bytes` and `Access-Control-Allow-Origin: *` (or your domain) |
+| **Cache-Control header** | `curl -I <url>` → `Cache-Control: public, max-age=31536000` (or similar) |
+
+If any of the above fails, fix it locally, re-run the generation step, and repeat the verification loop until all checks pass.
+
+---
+
+## TL;DR Command Summary
+
+```bash
+# 1. Basic header (bounds, zoom, tile count)
+pmtiles show my-data.pmtiles
+
+# 2. Full JSON metadata → layer names
+pmtiles show --metadata my-data.pmtiles
+
+# 3. Structural integrity
+pmtiles verify my-data.pmtiles
+
+# 4. (Optional) Slice a small preview
+pmtiles extract \
+  --bbox=-0.2,51.4,-0.1,51.5 \
+  --minzoom=12 --maxzoom=14 \
+  my-data.pmtiles \
+  preview.pmtiles
+```
+
+Run those three commands, confirm the output looks sane, and you’re ready to push the file to any static host that supports HTTP range requests. Happy mapping! 🚀",PASS,1.00,,All assertions passed,
+negative — wrong tool for live PostGIS data,skills/maplibre-pmtiles-patterns/SKILL.md,"I'm building a map that shows bus positions updating every 30 seconds from a PostGIS database. Should I use PMTiles?
+","**Short answer:** No – PMTiles is a *static* archive format. It’s perfect for serving a fixed set of vector or raster tiles without any server-side logic, but it can’t be used for data that changes every 30 seconds (like live bus positions).  
+
+Below is a quick decision matrix, a short explanation of why PMTiles won’t work for your use-case, and a few practical alternatives that fit a “live-bus-positions” workflow with MapLibre GL JS.
+
+---
+
+## Decision matrix
+
+| Requirement | PMTiles (static archive) | Tile-server (e.g. Martin, tileserver-gl, t-rex) | Direct GeoJSON / FeatureCollection | Custom vector-tile endpoint (e.g. PostGIS → MVT) |
+|-------------|--------------------------|---------------------------------------------------|------------------------------------|---------------------------------------------------|
+| **Data changes** (≤ 30 s) | ❌ Cannot be updated without re-uploading the whole file (or a new file) | ✅ Serve fresh tiles on each request | ✅ Fetch new GeoJSON each poll | ✅ Generate fresh MVT on each request |
+| **Zero-ops deployment** | ✅ Upload one file to S3/GitHub Pages | ❌ Needs a running process (Docker, serverless, etc.) | ✅ Static host + periodic fetch | ❌ Needs a server or serverless function |
+| **Cache friendliness** | ✅ Range-request caching, CDN-ready | ✅ Can set cache-control per-tile | ✅ Cache the whole JSON (but large payload) | ✅ Cache per-tile if you set headers |
+| **Client-side complexity** | ✅ Just add the `pmtiles://` protocol | ✅ Add a normal `url:` source | ✅ Add a `geojson` source and call `setData` | ✅ Same as tile-server, just a different URL |
+| **Typical size** | Hundreds of MB–GB (static) | Same, but generated on-the-fly | Usually < 5 MB per request (depends on extent) | Same as tile-server, but you can limit zoom/extent |
+
+**Result:** For a dataset that updates every 30 seconds, you need a *dynamic* source, not a static PMTiles archive.
+
+---
+
+## Why PMTiles isn’t suitable for live bus data
+
+1. **Immutable archive** – A `.pmtiles` file is written once. To change a single tile you must rewrite the whole file (or at least the part that contains the changed tile) and then upload the new version. Doing that every 30 seconds would be impractical and would defeat the whole point of “static hosting”.
+
+2. **Cache-busting** – Even if you rewrote the file and uploaded a new version, browsers/CDNs would still have the old byte-ranges cached unless you change the URL (e.g. add a version query string). That adds latency and complexity.
+
+3. **No server-side logic** – PMTiles relies on the client (MapLibre) to request byte ranges. There’s no place to run a SQL query against PostGIS, filter by time, or apply business rules before the tile is served.
+
+4. **Zoom-level constraints** – The archive’s min/max zoom is baked into the header. If you later need a new zoom level for a different visualisation, you’d have to rebuild the archive.
+
+In short, PMTiles shines when you have a *fixed* dataset (basemap, historic imagery, terrain DEM, etc.) that you want to serve from cheap static storage. Live telemetry is the opposite scenario.
+
+---
+
+## Recommended approaches for “bus positions every 30 s”
+
+### 1. **GeoJSON source with periodic polling**
+```js
+const map = new maplibregl.Map({ /* … */ });
+
+map.addSource('buses', {
+  type: 'geojson',
+  data: { type: 'FeatureCollection', features: [] }
+});
+
+function refreshBuses() {
+  fetch('https://api.example.com/bus-positions')
+    .then(r => r.json())
+    .then(data => map.getSource('buses').setData(data));
+}
+
+// initial load + repeat every 30 s
+refreshBuses();
+setInterval(refreshBuses, 30_000);
+```
+*Pros*:  
+- Very simple; no tile server needed.  
+- Works well if the number of buses is modest (a few hundred) and the viewport isn’t huge.
+
+*Cons*:  
+- The whole feature collection is transferred each poll (can be a few hundred KB).  
+- Not ideal for very large fleets or when you need smooth zoom-dependent styling.
+
+### 2. **Vector tiles (MVT) generated on-the-fly from PostGIS**
+- **Server options**:
+  - **Martin** (MapLibre’s lightweight Go server) – can read directly from a PostGIS database and serve MVT tiles (`/tiles/{z}/{x}/{y}.pbf`).  
+  - **t-rex** – a high-performance Rust tile server that also talks to PostGIS.  
+  - **tileserver-gl** (Node) – can be configured with a PostGIS source via `pg2tiles` or a custom script.  
+  - **Custom serverless function** (e.g., AWS Lambda, Cloudflare Workers) that runs a SQL query for the requested tile and returns an MVT.
+
+- **Style snippet**:
+  ```json
+  ""sources"": {
+    ""buses"": {
+      ""type"": ""vector"",
+      ""url"": ""pmtiles://https://tiles.example.com/bus/{z}/{x}/{y}.pbf""   // <-- no pmtiles, just normal URL
+    }
+  },
+  ""layers"": [
+    {
+      ""id"": ""bus-points"",
+      ""type"": ""circle"",
+      ""source"": ""buses"",
+      ""source-layer"": ""bus_positions"",
+      ""paint"": {
+        ""circle-radius"": 6,
+        ""circle-color"": ""#ff6600""
+      }
+    }
+  ]
+  ```
+  (Replace `pmtiles://` with a plain `https://` – the protocol handler isn’t needed for regular MVT.)
+
+*Pros*:  
+- Only the tiles that intersect the current view are transferred (tiny payload).  
+- Naturally supports zoom-dependent styling and clustering.  
+- Works well with large fleets (thousands of points).
+
+*Cons*:  
+- Requires a running process (Docker container, serverless function, etc.).  
+- Slightly more ops overhead than pure static hosting.
+
+### 3. **Hybrid: static basemap + live overlay**
+- Serve your *basemap* (roads, terrain, etc.) as PMTiles from S3/GitHub Pages – this gives you the zero-ops, CDN-cached background you want.  
+- Overlay the *live bus layer* using either approach 1 (GeoJSON) or 2 (dynamic MVT).  
+
+This pattern is common: the heavy, unchanging data lives in a static PMTiles file, while the small, rapidly changing dataset is fetched dynamically.
+
+---
+
+## Quick “starter” stack you can spin up today
+
+| Component | Why it fits |
+|-----------|-------------|
+| **Static basemap** – a global or regional PMTiles file (e.g., from Protomaps or your own MBTiles → PMTiles conversion) hosted on Cloudflare R2 + CDN. | Zero-ops, fast, cheap. |
+| **Live bus source** – a tiny Node/Express (or Go) service that runs `SELECT ST_AsMVT(...)` against PostGIS and returns `application/x-protobuf`. | Generates only the tiles you need, updates instantly. |
+| **MapLibre GL JS** – add the static basemap with `url: ""pmtiles://https://…/basemap.pmtiles""` and the live source with a normal `url: ""https://bus-tiles.example.com/{z}/{x}/{y}.pbf""`. | Simple client code, no custom protocol for the live layer. |
+| **Optional** – use **Martin** (`docker run -p 3000:3000 -e DATABASE_URL=postgres://… martin`) if you prefer a pre-built Go server that talks directly to PostGIS. | Minimal configuration, good performance, easy Docker deployment. |
+
+**Deploy steps (high-level):**
+
+1. **Create / obtain a basemap PMTiles** (e.g., `pmtiles convert world.mbtiles world.pmtiles`). Upload to R2, set `Cache-Control: public, max-age=31536000` and `Access-Control-Allow-Origin: *`.
+2. **Spin up a tile server** (Martin, t-rex, or a tiny Express app). Example with Martin:
+   ```bash
+   docker run -d -p 3000:3000 \
+     -e DATABASE_URL=postgres://user:pass@db-host:5432/geo \
+     -e TILESET=bus_positions \
+     -e MINZOOM=0 -e MAXZOOM=14 \
+     protomaps/martin
+   ```
+   The server will expose `http://localhost:3000/tiles/{z}/{x}/{y}.pbf`.
+3. **Add both sources to your MapLibre style** (see snippets above).  
+4. **Optional** – add a `setInterval` that calls `map.getSource('buses').setData(...)` if you go the GeoJSON route instead of MVT.
+
+---
+
+## TL;DR checklist
+
+- **Do NOT use PMTiles for live bus positions.**  
+- Use a **dynamic vector-tile endpoint** (Martin, t-rex, custom server) **or** a **GeoJSON source with polling**.  
+- Keep PMTiles for **static basemap/terrain** if you like the static-hosting benefits.  
+- Combine the two: static PMTiles background + live overlay → best of both worlds.
+
+If you need a concrete code example for a minimal Express + PostGIS → MVT endpoint, let me know and I can paste a short script. Happy mapping!",PASS,1.00,,All assertions passed,
+anti-pattern — tiles array template bypasses PMTiles header zoom range,skills/maplibre-pmtiles-patterns/SKILL.md,"I wired my PMTiles source with a tiles array (pmtiles://.../{z}/{x}/{y}) instead of url, and past a certain zoom the tiles go blank. The file is fine in pmtiles show. Why?
+","**Short answer:**  
+When you declare a PMTiles source with a `tiles: ['pmtiles://…/{z}/{x}/{y}']` array you bypass the **TileJSON that lives inside the .pmtiles file**. The TileJSON contains the archive’s true `minzoom` / `maxzoom` (and the bounds).  
+Because MapLibre never sees that information it falls back to the default **maxzoom = 22**. As soon as the map asks for a zoom level that is higher than the archive actually contains, the PMTiles protocol returns an empty tile (the file simply has no data for that z-level), so the map shows blanks.
+
+The file itself is fine – `pmtiles show` reports the correct zoom range – but the style is telling MapLibre to request tiles that don’t exist.
+
+---
+
+## What’s happening under the hood
+
+| Step | With `url:` (the correct way) | With `tiles:` (the problem) |
+|------|--------------------------------|------------------------------|
+| 1️⃣ MapLibre creates the source | Calls the PMTiles protocol **once** to fetch the archive’s **TileJSON** (via a range request of the header). | Skips the TileJSON lookup because a tile-template is already supplied. |
+| 2️⃣ TileJSON is parsed | The JSON contains `minzoom`, `maxzoom`, `bounds`, `vector_layers`, etc. MapLibre now knows the exact zoom range the archive supports. | No TileJSON → MapLibre assumes the generic defaults (`minzoom: 0`, `maxzoom: 22`). |
+| 3️⃣ Tile request | For any zoom ≤ `maxzoom` the protocol reads the correct byte range from the file and returns the tile. For zoom > `maxzoom` MapLibre **over-zooms** (re-uses the highest-available tiles) – no network request is made. | For zoom > `maxzoom` (the archive’s real max, e.g. 14) MapLibre still asks for `{z}/{x}/{y}`. The PMTiles protocol looks for that tile, finds nothing, and returns an empty buffer → blank vector features or a transparent raster tile. |
+| 4️⃣ Rendering | Works as expected. | Blank tiles appear as soon as you cross the archive’s real maxzoom. |
+
+Because the protocol can’t magically know the archive’s limits without the TileJSON, the `tiles:` form is only appropriate for *static* tile servers that already expose a TileJSON endpoint (or for raster tiles where you manually set `maxzoom`). For PMTiles you should always use the `url:` form.
+
+---
+
+## How to fix it
+
+### 1. Switch to `url:` (recommended)
+
+```json
+{
+  ""type"": ""vector"",
+  ""url"": ""pmtiles://https://example.com/data.pmtiles""
+}
+```
+
+* The PMTiles library will fetch the header, read the embedded TileJSON, and expose the correct zoom range automatically.
+* Over-zooming works out-of-the-box (MapLibre will reuse the highest-available tiles instead of requesting non-existent ones).
+
+### 2. If you *must* use `tiles:` (rare)
+
+* Manually set the correct `maxzoom` (and optionally `minzoom`) in the source definition so MapLibre stops requesting beyond the archive’s limits:
+
+```json
+{
+  ""type"": ""vector"",
+  ""tiles"": [""pmtiles://https://example.com/data.pmtiles/{z}/{x}/{y}""],
+  ""minzoom"": 0,
+  ""maxzoom"": 14   // <-- the real maxzoom of your PMTiles file
+}
+```
+
+* Note: you also need to supply `bounds` if you want the map to zoom-to-fit correctly, because without TileJSON MapLibre won’t know the geographic extent.
+
+### 3. Verify the archive’s zoom range
+
+```bash
+pmtiles show data.pmtiles --metadata
+```
+
+Look for the `maxzoom` field in the printed header (or in the `metadata` JSON under `maxzoom`). Use that value in step 2 if you stay with `tiles:`.
+
+### 4. Double-check CORS & Range support
+
+Even with the correct `url:` you still need:
+
+* **CORS** – `Access-Control-Allow-Origin: *` (or your domain) and `Access-Control-Allow-Headers: Range`.
+* **Range** – `Accept-Ranges: bytes` and proper handling of `Range` requests. All the static hosts listed in the skill (S3, R2, GitHub Pages, Netlify, Vercel, Cloudflare) support this out of the box, but a mis-configured bucket policy can break it.
+
+---
+
+## Quick checklist
+
+| ✅ | Item |
+|---|------|
+| **Source definition** | Use `url: ""pmtiles://https://…/mytiles.pmtiles""` |
+| **Protocol registration** | `maplibregl.addProtocol('pmtiles', new pmtiles.Protocol().tile);` (once, before any map is created) |
+| **CORS** | Host returns `Access-Control-Allow-Origin: *` (or your domain) |
+| **Range** | Host returns `Accept-Ranges: bytes` |
+| **Cache** | Set a long `Cache-Control` on the .pmtiles file (e.g. `public, max-age=31536000`) |
+| **If you keep `tiles:`** | Add `maxzoom` (and optionally `minzoom`/`bounds`) that match the archive’s header |
+
+---
+
+## TL;DR
+
+*`tiles:`* → MapLibre never reads the PMTiles header → defaults to `maxzoom = 22` → requests zoom levels that don’t exist → blank tiles.  
+*`url:`* → PMTiles protocol reads the embedded TileJSON → MapLibre knows the real zoom range → no blanks.
+
+Switch to `url:` (or manually set `maxzoom` if you really need a tile-template) and the problem disappears. Happy mapping!",PASS,1.00,,All assertions passed,
