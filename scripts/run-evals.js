@@ -71,9 +71,9 @@ import {
 } from './lib/eval-inputs.js';
 import {
   baselineRecords,
-  cutCandidates,
   firstRecordedGenerator,
-  planBaselines
+  planBaselines,
+  roundOf
 } from './lib/baselines.js';
 import { passCost, sizeConfig } from './lib/prompt-budget.js';
 import { lastGraded } from './lib/results-history.js';
@@ -1164,8 +1164,8 @@ export async function runEvals({
 }
 
 /**
- * Runs `configs` with the skill withheld as `baseline-<date>`, and writes each
- * graded config's cut candidates to `<work dir>/candidates.json`.
+ * Runs `configs` with the skill withheld as `baseline-<date>`. The publish job
+ * reads the round's cut candidates from the summary and sidecars it leaves.
  */
 export async function runBaselineRound({
   configs,
@@ -1183,21 +1183,8 @@ export async function runBaselineRound({
     workDir,
     generator
   });
-  const round = {
-    generator,
-    date,
-    configs: summary.configs
-      .filter(({ verdict }) => verdict === 'pass' || verdict === 'fail')
-      .map(({ skill }) => ({
-        skill,
-        candidates:
-          cutCandidates(readSidecar(join(workDir, `${name}-${skill}.json`))) ??
-          []
-      }))
-  };
-  writeFileSync(
-    join(workDir, 'candidates.json'),
-    JSON.stringify(round, null, 2) + '\n'
+  const round = roundOf(summary, (skill) =>
+    readSidecar(join(workDir, `${name}-${skill}.json`))
   );
   return { summary, round };
 }

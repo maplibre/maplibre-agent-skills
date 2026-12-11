@@ -35,6 +35,7 @@ import {
   SIGKILL_AFTER_MS,
   withoutUnwrittenSkills
 } from './run-evals.js';
+import { roundOf } from './lib/baselines.js';
 import { recordedInputs } from './lib/eval-inputs.js';
 import { listEvalConfigs } from './lib/eval-verdicts.js';
 
@@ -1701,6 +1702,13 @@ describe('costsOf', () => {
 });
 
 describe('runBaselineRound', () => {
+  // What scripts/baseline-issue.js reads in the publish job.
+  const roundOnDisk = (dir) => {
+    const summary = JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8'));
+    return roundOf(summary, (skill) =>
+      readFileSync(join(dir, `${summary.name}-${skill}.json`), 'utf8')
+    );
+  };
   const roundRow = (description, failureReason, testIdx) => ({
     testCase: { description },
     description,
@@ -1744,10 +1752,10 @@ describe('runBaselineRound', () => {
     assert.deepEqual(round.configs, [
       { skill: 'maplibre-cartography', candidates: ['explicit — one'] }
     ]);
-    assert.deepEqual(
-      JSON.parse(readFileSync(join(roundDir, 'candidates.json'), 'utf8')),
-      round
-    );
+    assert.equal(round.generator, 'next-pinned-generator');
+    assert.equal(round.date, '2026-12-03');
+    // The publish job reads the same round from what the run left on disk.
+    assert.deepEqual(roundOnDisk(roundDir), round);
     // The record names the generator, which the next run plans from.
     assert.equal(
       JSON.parse(
@@ -1793,6 +1801,40 @@ describe('runBaselineRound', () => {
 
     assert.equal(ran.length, 1);
     assert.deepEqual(summary.day.waiting, []);
+  });
+
+  it('leaves the candidates of each config it graded when cut short', async () => {
+    const { resultsDir, workDir } = workspace();
+    let calls = 0;
+    const spawn = async (command, args) => {
+      calls += 1;
+      if (calls > 1) throw new Error('runner lost');
+      const at = args.indexOf('--output');
+      writeFileSync(args[at + 1], 'Description,Status\n');
+      writeFileSync(args[at + 2], sidecar([roundRow('explicit — one', 0, 0)]));
+      return { exitCode: 0, durationMs: 1000 };
+    };
+
+    await assert.rejects(
+      runBaselineRound({
+        configs: [
+          'evals/prompts/maplibre-cartography.yaml',
+          'evals/prompts/maplibre-terrain-rendering.yaml'
+        ],
+        date: '2026-12-03',
+        workDir,
+        generator: 'next-pinned-generator',
+        resultsDir,
+        budgetMinutes: 240,
+        spawn,
+        log: () => {}
+      }),
+      /runner lost/
+    );
+
+    assert.deepEqual(roundOnDisk(workDir).configs, [
+      { skill: 'maplibre-cartography', candidates: ['explicit — one'] }
+    ]);
   });
 });
 

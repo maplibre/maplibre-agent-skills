@@ -100,9 +100,26 @@ export function cutCandidates(sidecarText) {
 }
 
 /**
+ * A baseline round from the summary its run rewrites as each config finishes:
+ * the generator, the date, and each graded config with its cut candidates.
+ * `readSidecar(skill)` returns that config's promptfoo JSON, or null.
+ */
+export function roundOf(summary, readSidecar) {
+  return {
+    generator: summary.generator,
+    date: summary.name.replace(/^baseline-/, ''),
+    configs: summary.configs
+      .filter(({ verdict }) => verdict === 'pass' || verdict === 'fail')
+      .map(({ skill }) => ({
+        skill,
+        candidates: cutCandidates(readSidecar(skill)) ?? []
+      }))
+  };
+}
+
+/**
  * The issue for a baseline round's cut candidates, or null when it found none.
- * `round` is the runner's record: the generator, and each graded config with
- * its candidates.
+ * `round` is what `roundOf` returns.
  */
 export function candidatesIssue(round, { date, runUrl }) {
   const found = (round?.configs ?? []).filter(

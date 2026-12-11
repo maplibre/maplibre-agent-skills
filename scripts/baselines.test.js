@@ -5,7 +5,8 @@ import {
   candidatesIssue,
   cutCandidates,
   firstRecordedGenerator,
-  planBaselines
+  planBaselines,
+  roundOf
 } from './lib/baselines.js';
 
 const OLD = 'groq:openai/gpt-oss-120b';
@@ -148,6 +149,41 @@ describe('cutCandidates', () => {
     assert.equal(cutCandidates('{ not json'), null);
     assert.equal(cutCandidates(null), null);
     assert.equal(cutCandidates(JSON.stringify({ results: {} })), null);
+  });
+});
+
+describe('roundOf', () => {
+  const sidecar = (rows) => JSON.stringify({ results: { results: rows } });
+
+  it('lists each graded config with its candidates, and none without a verdict', () => {
+    const sidecars = {
+      'maplibre-a': sidecar([
+        { testCase: { description: 'explicit — one' }, failureReason: 0 }
+      ]),
+      'maplibre-b': sidecar([
+        { testCase: { description: 'implicit — two' }, failureReason: 1 }
+      ])
+    };
+    const round = roundOf(
+      {
+        name: 'baseline-2026-12-03',
+        generator: NEW,
+        configs: [
+          { skill: 'maplibre-a', verdict: 'fail' },
+          { skill: 'maplibre-b', verdict: 'fail' },
+          { skill: 'maplibre-c', verdict: 'error' }
+        ]
+      },
+      (skill) => sidecars[skill] ?? null
+    );
+    assert.deepEqual(round, {
+      generator: NEW,
+      date: '2026-12-03',
+      configs: [
+        { skill: 'maplibre-a', candidates: ['explicit — one'] },
+        { skill: 'maplibre-b', candidates: [] }
+      ]
+    });
   });
 });
 
