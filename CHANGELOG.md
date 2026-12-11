@@ -4,6 +4,16 @@ Notable changes to this repo's skills and tooling. Loosely follows [Keep a Chang
 
 ## [Unreleased]
 
+<!-- bump: patch -->
+
+### Fixed
+
+- `maplibre-mapbox-migration`: recommends Terra Draw over `@mapbox/mapbox-gl-draw` and lists what breaks when draw is kept as is, since answers offered a MapLibre draw package that does not exist ([#232](https://github.com/maplibre/maplibre-agent-skills/pull/232))
+
+### Internal
+
+- `eval.yml`: after a generator pin change, the scheduled run grades each config's baseline under the new pin with what the day has left, and opens an issue listing the tests that pass without the skill as cut candidates ([#223](https://github.com/maplibre/maplibre-agent-skills/pull/223))
+
 ## [0.4.0] - 2026-11-26
 
 ### Added
