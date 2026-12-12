@@ -1,0 +1,794 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green disappears in the trees, brown disappears on the dirt” into **icons that stay readable on any satellite / aerial image**.  
+All of the tricks come from the *MapLibre-Cartography* skill – halo/outline, SDF sprites, contact-shadows, colour choice, layer order and a few extra MapLibre settings.
+
+---
+
+## 1. The core idea – separate the icon from the photo by **chroma, not hue**
+
+*Imagery is low-saturation and highly variable.*  
+The most reliable way to stand out is to give the icon a **high-chroma, mid-value colour** (e.g. amber, terracotta, teal) **and then carve a dark semi-transparent halo around it**.  
+The halo works the same way a text halo does: it creates a thin “border” that is guaranteed to contrast with *any* background because it is dark and partially transparent.
+
+### Quick rule-of-thumb
+
+| Desired visual weight | Recommended fill colour | Recommended halo |
+|-----------------------|------------------------|------------------|
+| Normal POI / marker   | Saturated amber `#ff8800` (or teal `#00b3b3`) | `rgba(0,0,0,0.75)` 1 px |
+| Emergency / “must-see”| Very bright yellow `#ffeb00` | `rgba(0,0,0,0.85)` 2 px |
+| Low-priority / background| Light grey `#c0c0c0` | `rgba(0,0,0,0.6)` 1 px |
+
+If you already have a colour palette you want to keep, **just add the halo** – you’ll instantly gain > 90 % contrast on most imagery.
+
+---
+
+## 2. Use **SDF (Signed-Distance-Field) sprites** so MapLibre can draw a halo for you
+
+### 2.1. Convert your SVG/PNG to an SDF sprite
+
+```js
+// 1️⃣ fetch the SVG (or PNG) that you want to use as a marker
+fetch('icons/marker.svg')
+  .then(r => r.text())
+  .then(svg => {
+    // 2️⃣ create an Image element – the browser rasterises the SVG
+    const img = new Image();
+    const svgBlob = new Blob([svg], {type: 'image/svg+xml'});
+    img.src = URL.createObjectURL(svgBlob);
+    img.onload = () => {
+      // 3️⃣ add it to the map as an SDF sprite
+      map.addImage('my-marker-sdf', img, { sdf: true, pixelRatio: 2 });
+    };
+  });
+```
+
+*Why SDF?*  
+Only SDF images respect the `icon-halo-*` paint properties. A regular raster sprite would need the halo baked into the file, which makes it impossible to change later.
+
+### 2.2. Style the icon layer
+
+```json
+{
+  ""id"": ""my-points"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points-source"",
+  ""layout"": {
+    ""icon-image"": ""my-marker-sdf"",
+    ""icon-size"": [""interpolate"", [""linear""], [""zoom""], 5, 0.6, 12, 1.2],
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": false
+  },
+  ""paint"": {
+    // 1️⃣ recolour the SDF fill (optional – you can keep the original colour)
+    ""icon-color"": ""#ff8800"",
+
+    // 2️⃣ dark semi-transparent halo – the magic that guarantees contrast
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 1.2,          // in pixels, adjust per zoom if you like
+    ""icon-halo-blur"": 0.5,           // softens the edge a little
+
+    // 3️⃣ optional contact-shadow (adds a “footprint” on the ground)
+    ""icon-shadow-color"": ""rgba(0,0,0,0.4)"",
+    ""icon-shadow-size"": 0.4,         // radius in icon-size units
+    ""icon-shadow-blur"": 0.6
+  }
+}
+```
+
+**Result:** The amber fill reads on green forest, brown soil, blue water, and bright rooftops; the dark halo guarantees a clean edge even when the background colour is similar.
+
+---
+
+## 3. If you *must* use a **full-colour raster sprite** (PNG, JPEG)
+
+1. **Bake a thin outline** (1–2 px) into the PNG itself. Use a dark colour (`#000000` at 75 % opacity) that follows the shape of the icon.
+2. **Add a contact-shadow** in the image editor (a blurred ellipse under the base).  
+   *Tip:* Keep the shadow direction consistent with the hillshade illumination (usually NW / 315°) so the icon feels “grounded”.
+3. **Export at 2× or 4×** the display size you need, then set `icon-size` in the style to scale it down. This preserves the crispness of the outline.
+
+> **Why not rely on a raster halo?**  
+> Because you lose the ability to change the halo colour or width at runtime, and you can’t make it semi-transparent without re-exporting the asset.
+
+---
+
+## 4. Add a **contact-shadow** (the “ground-anchor” cue) – optional but highly effective
+
+MapLibre supports a **pseudo-shadow** for SDF icons via the `icon-shadow-*` properties (available from v2.4 onward). It draws a blurred ellipse *under* the icon, not a drop-shadow that makes the icon float.
+
+```json
+""icon-shadow-color"": ""rgba(0,0,0,0.45)"",
+""icon-shadow-size"": 0.35,
+""icon-shadow-blur"": 0.6
+```
+
+If you are on an older version, bake the shadow into the sprite (see §3).
+
+---
+
+## 5. Keep the **layer ordering** correct
+
+Your icon layer should be **above the raster imagery** but **below any basemap label layers** (unless you want the icons to cover the labels). The canonical order is:
+
+```
+background
+raster-imagery (satellite)
+hillshade (optional)
+terrain-fills (water, land, parks)
+road / line layers
+--- your data polygon / line layers ---
+basemap symbol layers (labels, road-name symbols)
+--- your point-icon layer (symbol) ---
+your custom label layers (if any)
+```
+
+If you inject the layer at runtime, use the *injection pattern*:
+
+```js
+const firstSymbolId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+map.addLayer(iconLayerObject, firstSymbolId); // inserts just before the first label layer
+```
+
+That guarantees your icons never obscure the basemap’s own place-names.
+
+---
+
+## 6. Fine-tune **icon size & halo width by zoom**
+
+Small icons at low zoom need a relatively **thicker halo** because the pixel-grid is coarse. You can interpolate both values:
+
+```json
+""icon-size"": [
+  ""interpolate"", [""linear""], [""zoom""],
+  5, 0.5,
+  10, 1.0,
+  14, 1.5
+],
+""icon-halo-width"": [
+  ""interpolate"", [""linear""], [""zoom""],
+  5, 1.5,
+  10, 1.2,
+  14, 0.9
+]
+```
+
+---
+
+## 7. Accessibility check (WCAG)
+
+The **combined colour of text+halo** must meet a 4.5:1 contrast ratio against the *average* background. For icons the same rule applies: the dark halo (`rgba(0,0,0,0.75)`) against a white or bright fill gives a contrast well above the AA threshold even on bright snow or sand. Use the WebAIM Contrast Checker on the **halo-plus-fill colour** (treat the halo as a thin border around the fill).
+
+---
+
+## 8. Quick checklist – copy-paste into your project
+
+```js
+// 1️⃣ Load an SDF sprite (run once after map creation)
+fetch('icons/marker.svg')
+  .then(r => r.text())
+  .then(svg => {
+    const img = new Image();
+    const blob = new Blob([svg], {type: 'image/svg+xml'});
+    img.src = URL.createObjectURL(blob);
+    img.onload = () => map.addImage('marker-sdf', img, {sdf: true});
+  });
+
+// 2️⃣ Add the icon layer (after the basemap’s first symbol layer)
+const firstSymbol = map.getStyle().layers.find(l => l.type === 'symbol').id;
+map.addLayer({
+  id: 'my-points',
+  type: 'symbol',
+  source: 'my-points-source',
+  layout: {
+    'icon-image': 'marker-sdf',
+    'icon-size': ['interpolate', ['linear'], ['zoom'], 5, 0.6, 12, 1.2],
+    'icon-allow-overlap': true
+  },
+  paint: {
+    'icon-color': '#ff8800',                     // saturated amber
+    'icon-halo-color': 'rgba(0,0,0,0.75)',       // dark semi-transparent halo
+    'icon-halo-width': ['interpolate', ['linear'], ['zoom'], 5, 1.5, 12, 1.0],
+    'icon-halo-blur': 0.5,
+    'icon-shadow-color': 'rgba(0,0,0,0.45)',     // optional contact-shadow
+    'icon-shadow-size': 0.35,
+    'icon-shadow-blur': 0.6
+  }
+}, firstSymbol);
+```
+
+---
+
+## 9. What if you can’t switch to SDF?
+
+| Problem | Work-around |
+|---------|-------------|
+| **No halo support** (raster PNG) | Edit the PNG in Photoshop / Inkscape: add a 1-2 px dark outline + a soft ellipse underneath. Export at 2× size. |
+| **Icon colour must stay green/brown** | Keep the colour *but* add a **dark halo** (baked into the PNG) and a **bright inner stroke** (e.g., white 1 px) to create a “double-outline” effect. |
+| **Too many icons, performance concerns** | Use a **single SDF sprite sheet** with multiple `icon-image` IDs (MapLibre can reference any sub-image). This reduces texture swaps. |
+
+---
+
+## 10. TL;DR – the recipe in one paragraph
+
+> **Make every point icon an SDF sprite, recolour it with a saturated hue, and give it a dark semi-transparent halo (`rgba(0,0,0,0.75)`) plus a subtle contact-shadow.** Interpolate halo width and icon size with zoom, place the layer just before the first basemap label layer, and you’ll have markers that stay visible over any satellite or aerial background while still looking cartographically clean.
+
+Give it a try, tweak the halo width to your taste, and you’ll see the “camouflage” problem disappear. Happy mapping!",PASS,1.00,,All assertions passed,
+anti-pattern — reducing road opacity to calm bright roads on imagery,skills/maplibre-cartography/SKILL.md,I dropped my OSM Bright vector road layers on top of satellite imagery and the bright orange/yellow roads look garish and dominate the map. My instinct is to lower their opacity so the imagery shows through. Is that the right fix?,"### Short answer  
+**No – lowering the opacity of the OSM Bright road layers is the wrong fix.**  
+A semi-transparent orange/yellow line lets the busy photographic background bleed through, which makes the roads look fuzzy, reduces their visual hierarchy, and can break contrast-accessibility requirements.  
+
+Instead, treat the satellite image as the *subject* and the roads as a *reference overlay*:  
+
+1. **Desaturate the road palette** (move the colors toward neutral greys or muted earth tones).  
+2. **Keep the roads opaque** – the road fill and its casing should be solid so the line stays crisp.  
+3. **Encode hierarchy with width and value**, not with bright hue.  
+4. **Adjust the casing** so it contains the fill and provides a clear edge.  
+5. **Optionally interpolate colour/brightness by zoom** so low-zoom roads stay subtle while high-zoom roads become a bit brighter.
+
+Below is a step-by-step recipe, plus a ready-to-paste style snippet that you can drop into a MapLibre GL JS style JSON.
+
+---
+
+## 1️⃣ Why opacity isn’t the solution
+
+| Problem | What happens when you lower opacity |
+|---------|--------------------------------------|
+| **Loss of crispness** | The road line blends with the underlying pixels, creating a “ghost” effect. |
+| **Contrast collapse** | Semi-transparent orange on a bright field or dark forest can fall below the 4.5:1 WCAG contrast ratio, making the road unreadable for many users. |
+| **Hierarchy confusion** | Opacity is a visual weight cue, but it competes with line-width and colour-value. A faint road can look less important than a thin, bright one, which is the opposite of what you want for major highways. |
+| **Performance hit** | Transparent fragments force the GPU to blend more pixels, which can reduce frame-rate on low-end devices. |
+
+The cartographic literature (and the **MapLibre-Cartography** skill) recommends **opaque, desaturated lines** for overlays on imagery.
+
+---
+
+## 2️⃣ The “road-over-imagery” recipe
+
+### 2.1 Choose a neutral colour palette
+
+| Road class | Recommended fill (opaque) | Recommended casing (opaque) |
+|------------|---------------------------|-----------------------------|
+| Motorway / freeway | `#e0e0e0` (light-grey) | `#6e6e6e` (mid-grey) |
+| Primary / trunk | `#c8c8c8` | `#5a5a5a` |
+| Secondary | `#b0b0b0` | `#474747` |
+| Tertiary / residential | `#9a9a9a` | `#383838` |
+| Service / footway | `#7f7f7f` (thin) | `#2c2c2c` (thin) |
+
+*Why grey?*  
+- Grey is neutral, so it never clashes with the many hues found in satellite imagery (green fields, blue water, red roofs).  
+- A range of light-to-dark greys preserves the visual hierarchy that colour-hue originally provided.
+
+### 2.2 Keep the lines **opaque**
+
+```json
+{
+  ""id"": ""road-fill"",
+  ""type"": ""line"",
+  ""source"": ""osm"",
+  ""source-layer"": ""road"",
+  ""filter"": [""=="", ""$type"", ""LineString""],
+  ""paint"": {
+    ""line-color"": [
+      ""match"",
+      [""get"", ""class""],
+      ""motorway"", ""#e0e0e0"",
+      ""primary"",   ""#c8c8c8"",
+      ""secondary"", ""#b0b0b0"",
+      ""tertiary"",  ""#9a9a9a"",
+      ""#7f7f7f""   // default (service, footway, etc.)
+    ],
+    ""line-width"": [
+      ""interpolate"",
+      [""linear""],
+      [""zoom""],
+      5, 0.5,
+      10, 2,
+      14, 6,
+      18, 12
+    ],
+    ""line-opacity"": 1.0
+  }
+}
+```
+
+### 2.3 Add a **casing** that is darker than the fill
+
+```json
+{
+  ""id"": ""road-casing"",
+  ""type"": ""line"",
+  ""source"": ""osm"",
+  ""source-layer"": ""road"",
+  ""filter"": [""=="", ""$type"", ""LineString""],
+  ""paint"": {
+    ""line-color"": [
+      ""match"",
+      [""get"", ""class""],
+      ""motorway"", ""#6e6e6e"",
+      ""primary"",   ""#5a5a5a"",
+      ""secondary"", ""#474747"",
+      ""tertiary"",  ""#383838"",
+      ""#2c2c2c""
+    ],
+    ""line-width"": [
+      ""interpolate"",
+      [""linear""],
+      [""zoom""],
+      5, 1,
+      10, 3,
+      14, 8,
+      18, 14
+    ],
+    ""line-opacity"": 1.0
+  }
+}
+```
+
+**Why a separate casing layer?**  
+- The casing provides a crisp edge that separates the road from the photo background, especially on bright rooftops or dark forest canopies.  
+- By making the casing *darker* (instead of black) you avoid a cartoon-ish outline and keep the visual language consistent with the rest of the map.
+
+### 2.4 Interpolate colour/brightness by zoom (optional)
+
+If you still feel the low-zoom roads are too heavy, you can lighten the fill as you zoom in:
+
+```json
+{
+  ""id"": ""road-fill-zoom"",
+  ""type"": ""line"",
+  ""source"": ""osm"",
+  ""source-layer"": ""road"",
+  ""filter"": [""=="", ""$type"", ""LineString""],
+  ""paint"": {
+    ""line-color"": [
+      ""interpolate"",
+      [""linear""],
+      [""zoom""],
+      5, ""#6e6e6e"",   // dark at far-zoom (few roads)
+      10, ""#8a8a8a"",  // medium
+      14, ""#c8c8c8""   // light at close-zoom (many roads)
+    ],
+    ""line-width"": [ /* same as above */ ],
+    ""line-opacity"": 1.0
+  }
+}
+```
+
+### 2.5 Keep the **road-label** hierarchy separate
+
+Road labels should stay **above** the road lines but **below** any custom point-of-interest symbols you add later. Use the same colour-halo rule that applies to any label on imagery:
+
+```json
+{
+  ""id"": ""road-label"",
+  ""type"": ""symbol"",
+  ""source"": ""osm"",
+  ""source-layer"": ""road"",
+  ""filter"": [""=="", ""class"", ""motorway""],
+  ""layout"": {
+    ""text-field"": [""get"", ""ref""],
+    ""text-font"": [""Noto Sans Bold""],
+    ""text-size"": [
+      ""interpolate"",
+      [""linear""],
+      [""zoom""],
+      10, 10,
+      14, 14,
+      18, 18
+    ],
+    ""symbol-placement"": ""line"",
+    ""text-allow-overlap"": false,
+    ""text-ignore-placement"": false
+  },
+  ""paint"": {
+    ""text-color"": ""#ffffff"",
+    ""text-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""text-halo-width"": 1.2
+  }
+}
+```
+
+---
+
+## 3️⃣ Layer ordering – make sure the roads sit **under** the basemap labels
+
+When you inject your own road layers into an existing satellite style, follow the **injection pattern**:
+
+```js
+// Find the first symbol layer (usually the basemap's place/road labels)
+const firstSymbolId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+
+// Insert your road fill *below* the basemap labels
+map.addLayer(roadFillLayer, firstSymbolId);
+
+// Insert the casing *just above* the fill (still below labels)
+map.addLayer(roadCasingLayer, firstSymbolId);
+
+// Finally add your own road-label layer *above* the basemap labels
+map.addLayer(roadLabelLayer, firstSymbolId + '-top'); // or use addLayer after the last symbol
+```
+
+**Result:**  
+- Satellite imagery → hillshade (if any) → terrain fills → **your opaque, muted roads** → basemap road/place labels → **your road labels** → any custom POI symbols.
+
+---
+
+## 4️⃣ Accessibility check
+
+1. **Contrast** – The combination of white text + dark halo (`rgba(0,0,0,0.75)`) on any background meets WCAG AA for normal-size text.  
+2. **Colour-only cues** – Road hierarchy is now expressed by **width** and **value** (light vs. dark), not by hue, satisfying the “do not rely on colour alone” rule.  
+3. **Minimum size** – The smallest road width in the example is 0.5 px at zoom 5, which is still visible on high-DPI screens; you can raise it to 1 px if you need a larger minimum.  
+4. **Screen-reader support** – Remember that the WebGL canvas itself isn’t readable. Provide a hidden table or ARIA-labelled description of the map’s key layers if you need full accessibility compliance.
+
+---
+
+## 5️⃣ Quick checklist for “bright orange roads on satellite”
+
+| ✅ Done? | Action |
+|---------|--------|
+| **Desaturate** | Replace orange/yellow fills with neutral greys (see palette). |
+| **Opaque** | Set `line-opacity: 1`. |
+| **Casing** | Add a darker-than-fill line-width-slightly-larger layer. |
+| **Width hierarchy** | Use `line-width` ramps to encode road class. |
+| **Zoom-based colour** (optional) | Interpolate fill colour from dark → light as you zoom in. |
+| **Layer order** | Insert road layers **below** the first symbol layer of the basemap. |
+| **Label halo** | Use white text + dark semi-transparent halo for any road labels. |
+| **Contrast test** | Verify with a contrast checker that text+halo ≥ 4.5:1 on typical imagery patches. |
+| **Performance** | Keep layers simple (no unnecessary `line-dasharray` or `line-gradient` on roads). |
+
+If you tick all the boxes, the roads will look **subtle, crisp, and correctly ordered** on top of your satellite imagery—without the garish, “neon-sign” effect that opacity alone cannot fix.
+
+---
+
+### TL;DR code snippet (copy-paste)
+
+```json
+[
+  // 1️⃣ Road fill (muted grey)
+  {
+    ""id"": ""road-fill"",
+    ""type"": ""line"",
+    ""source"": ""osm"",
+    ""source-layer"": ""road"",
+    ""paint"": {
+      ""line-color"": [
+        ""match"",
+        [""get"", ""class""],
+        ""motorway"", ""#e0e0e0"",
+        ""primary"",   ""#c8c8c8"",
+        ""secondary"", ""#b0b0b0"",
+        ""tertiary"",  ""#9a9a9a"",
+        ""#7f7f7f""
+      ],
+      ""line-width"": [
+        ""interpolate"",
+        [""linear""],
+        [""zoom""],
+        5, 0.5,
+        10, 2,
+        14, 6,
+        18, 12
+      ],
+      ""line-opacity"": 1
+    }
+  },
+
+  // 2️⃣ Road casing (darker grey)
+  {
+    ""id"": ""road-casing"",
+    ""type"": ""line"",
+    ""source"": ""osm"",
+    ""source-layer"": ""road"",
+    ""paint"": {
+      ""line-color"": [
+        ""match"",
+        [""get"", ""class""],
+        ""motorway"", ""#6e6e6e"",
+        ""primary"",   ""#5a5a5a"",
+        ""secondary"", ""#474747"",
+        ""tertiary"",  ""#383838"",
+        ""#2c2c2c""
+      ],
+      ""line-width"": [
+        ""interpolate"",
+        [""linear""],
+        [""zoom""],
+        5, 1,
+        10, 3,
+        14, 8,
+        18, 14
+      ],
+      ""line-opacity"": 1
+    }
+  },
+
+  // 3️⃣ Road labels (white text, dark halo)
+  {
+    ""id"": ""road-label"",
+    ""type"": ""symbol"",
+    ""source"": ""osm"",
+    ""source-layer"": ""road"",
+    ""filter"": [""=="", ""class"", ""motorway""],
+    ""layout"": {
+      ""text-field"": [""get"", ""ref""],
+      ""text-font"": [""Noto Sans Bold""],
+      ""text-size"": [
+        ""interpolate"",
+        [""linear""],
+        [""zoom""],
+        10, 10,
+        14, 14,
+        18, 18
+      ],
+      ""symbol-placement"": ""line""
+    },
+    ""paint"": {
+      ""text-color"": ""#ffffff"",
+      ""text-halo-color"": ""rgba(0,0,0,0.75)"",
+      ""text-halo-width"": 1.2
+    }
+  }
+]
+```
+
+Insert the three layers **just before** the first `symbol` layer of the satellite style, and you’ll have a clean, readable road overlay that respects both cartographic hierarchy and accessibility. Happy styling!",PASS,1.00,,All assertions passed,
+negative — out-of-scope question about map camera animation,skills/maplibre-cartography/SKILL.md,How do I smoothly fly the camera to a new location in MapLibre GL JS after the user clicks a button?,"Below is a **step-by-step recipe** for “fly-to” navigation that feels smooth, stays on-brand with cartographic best-practice, and works on any MapLibre GL JS map (v2.x or later).
+
+---
+
+## 1. What “fly” really means in MapLibre
+
+| API | What it does | When to use it |
+|-----|--------------|----------------|
+| `map.flyTo(options)` | Animates the **camera** (center, zoom, bearing, pitch) with a *smooth, curved* trajectory that mimics a real-world flight. It automatically eases in/out and respects the map’s `maxZoom`/`minZoom`. | Most UI-driven jumps (button click, menu selection, search result). |
+| `map.easeTo(options)` | Same as `flyTo` but moves **linearly** (no “flight” curve). Good for subtle pans/zooms where you don’t want the “arc”. | Tiny adjustments, e.g. nudging the view a few meters. |
+| `map.jumpTo(options)` | Instantly snaps – no animation. | Debugging or when you need an immediate change (e.g. resetting after a crash). |
+
+For a button-triggered navigation you almost always want `flyTo`.
+
+---
+
+## 2. Minimal HTML & CSS
+
+```html
+<!DOCTYPE html>
+<html lang=""en"">
+<head>
+  <meta charset=""UTF-8"">
+  <title>MapLibre Fly-to Demo</title>
+  <link href=""https://unpkg.com/maplibre-gl@2.4.0/dist/maplibre-gl.css"" rel=""stylesheet""/>
+  <style>
+    body, html { margin:0; height:100%; }
+    #map { position:absolute; top:0; bottom:0; width:100%; }
+    .control {
+      position: absolute;
+      top: 10px; left: 10px;
+      background: rgba(255,255,255,0.9);
+      padding: 6px 10px;
+      border-radius: 4px;
+      font-family: system-ui, sans-serif;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+<div id=""map""></div>
+<div class=""control"" id=""flyBtn"">Fly to Grand Canyon</div>
+
+<script src=""https://unpkg.com/maplibre-gl@2.4.0/dist/maplibre-gl.js""></script>
+<script src=""fly.js""></script>
+</body>
+</html>
+```
+
+*The button (`#flyBtn`) is deliberately lightweight and high-contrast so it meets WCAG 2.1 AA (white text on a semi-transparent dark background).*
+
+---
+
+## 3. JavaScript – the “fly” logic (`fly.js`)
+
+```js
+// ---------------------------------------------------
+// 1️⃣  Initialise the map (satellite imagery example)
+// ---------------------------------------------------
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://demotiles.maplibre.org/style.json', // light vector basemap
+  center: [-122.447303, 37.753574], // San Francisco
+  zoom: 12,
+  pitch: 45,          // give a 3-D feel (optional)
+  bearing: 0,
+  antialias: true
+});
+
+// ---------------------------------------------------
+// 2️⃣  Add a simple marker at the target location
+// ---------------------------------------------------
+const target = {
+  lng: -112.140110, // Grand Canyon West Rim
+  lat: 36.054445,
+  zoom: 13,
+  bearing: 30,      // slight rotation for drama
+  pitch: 60         // more 3-D perspective
+};
+
+new maplibregl.Marker({color: '#ff6600'})
+  .setLngLat([target.lng, target.lat])
+  .addTo(map);
+
+// ---------------------------------------------------
+// 3️⃣  Fly-to helper – reusable & configurable
+// ---------------------------------------------------
+function flyToLocation({lng, lat, zoom, bearing = 0, pitch = 0, duration = 2000}) {
+  // `duration` is in ms; 1500-2500 ms feels “smooth” for most desktop screens.
+  // `curve` (default 1.42) controls how “high” the flight arc is.
+  // `speed` (default 1.2) is the average speed in screen-pixels per ms.
+  map.flyTo({
+    center: [lng, lat],
+    zoom,
+    bearing,
+    pitch,
+    duration,
+    curve: 1.4,          // a gentle arc – increase for a higher flight
+    speed: 1.2,          // keep it readable; lower = slower, higher = faster
+    easing: t => t,      // linear easing (default is easeOutCubic)
+    essential: true      // respects “prefers-reduced-motion”
+  });
+}
+
+// ---------------------------------------------------
+// 4️⃣  Wire the button – respect reduced-motion preference
+// ---------------------------------------------------
+document.getElementById('flyBtn').addEventListener('click', () => {
+  // If the user has “Reduce Motion” enabled, fall back to a simple pan.
+  const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (prefersReduced) {
+    map.easeTo({
+      center: [target.lng, target.lat],
+      zoom: target.zoom,
+      bearing: target.bearing,
+      pitch: target.pitch,
+      duration: 800
+    });
+  } else {
+    flyToLocation(target);
+  }
+});
+```
+
+### Why these options?
+
+| Option | Reason (cartographic best-practice) |
+|--------|--------------------------------------|
+| `duration: 2000` | 2 seconds is long enough for the eye to follow the motion but short enough to keep the UI snappy. |
+| `curve: 1.4` | Gives a modest “flight arc”. A too-high curve (≥ 2) makes the camera swing far above the map, breaking the mental model of “where am I?”. |
+| `speed: 1.2` | Normalises the animation across different zoom levels – the camera won’t feel *too fast* when zoomed out. |
+| `easing: t => t` | Linear easing keeps the speed constant; you can swap for `t => t*t*t` (ease-in-cubic) if you want a slower start. |
+| `essential: true` | Tells the browser that the animation is **non-essential** for the user’s task, so it can be suppressed when the user has “Reduce Motion” turned on (accessibility). |
+| `bearing` & `pitch` | Adding a slight rotation and tilt gives depth on satellite imagery, but keep them modest (≤ 60°) so the map stays readable. |
+
+---
+
+## 4. Optional Enhancements
+
+| Goal | Code snippet |
+|------|--------------|
+| **Fly to a bounding box** (e.g. a city polygon) | ```js map.fitBounds([[west, south], [east, north]], {padding: 40, duration: 1800}); ``` |
+| **Show a temporary “pulse” marker** while the camera moves | ```js const pulse = new maplibregl.Marker({element: createPulseDiv()}).setLngLat([lng, lat]).addTo(map); setTimeout(()=>pulse.remove(), 2500); ``` |
+| **Synchronise multiple maps** (e.g. inset + main) | Call the same `flyToLocation` on each `Map` instance inside the button handler. |
+| **Add a “fly-back” button** | Store the previous camera state (`map.getCenter()`, `map.getZoom()`, …) before calling `flyTo`, then reverse it on the second button. |
+
+---
+
+## 5. Checklist – Did you cover the cartographic & accessibility basics?
+
+- **Contrast** – The button’s background (`rgba(0,0,0,0.6)`) vs. white text meets 4.5:1 contrast.  
+- **Figure-ground** – The target marker uses a saturated orange (`#ff6600`) that stands out against both light vector basemaps and satellite imagery (see the *MapLibre-Cartography* skill for halo rules).  
+- **Layer ordering** – The marker is added **after** the basemap layers, so it sits on top of everything but **below** any custom symbol layers you might later inject.  
+- **Reduced-motion** – The `essential: true` flag + the `prefers-reduced-motion` check ensure users who disable animation still get a quick pan.  
+- **Zoom-dependent hierarchy** – The target zoom (`13`) is high enough that road labels and terrain detail are legible, but not so high that the map becomes cluttered.  
+
+---
+
+## 6. Full Working Example (Paste-and-run)
+
+If you want a single-file demo, copy everything below into an `index.html` and open it in a browser:
+
+```html
+<!DOCTYPE html>
+<html lang=""en"">
+<head>
+  <meta charset=""UTF-8"">
+  <title>MapLibre Fly-to Demo</title>
+  <link href=""https://unpkg.com/maplibre-gl@2.4.0/dist/maplibre-gl.css"" rel=""stylesheet""/>
+  <style>
+    html,body{margin:0;height:100%;}
+    #map{position:absolute;top:0;bottom:0;width:100%;}
+    .control{
+      position:absolute;top:10px;left:10px;
+      background:rgba(0,0,0,0.6);
+      color:#fff;padding:6px 12px;
+      border-radius:4px;font-family:sans-serif;
+      cursor:pointer;
+    }
+  </style>
+</head>
+<body>
+<div id=""map""></div>
+<div class=""control"" id=""flyBtn"">Fly to Grand Canyon</div>
+
+<script src=""https://unpkg.com/maplibre-gl@2.4.0/dist/maplibre-gl.js""></script>
+<script>
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://demotiles.maplibre.org/style.json',
+    center: [-122.447303, 37.753574],
+    zoom: 12,
+    pitch: 45,
+    bearing: 0,
+    antialias: true
+  });
+
+  const target = {
+    lng: -112.140110,
+    lat: 36.054445,
+    zoom: 13,
+    bearing: 30,
+    pitch: 60
+  };
+
+  new maplibregl.Marker({color:'#ff6600'}).setLngLat([target.lng, target.lat]).addTo(map);
+
+  function flyToLocation({lng, lat, zoom, bearing = 0, pitch = 0, duration = 2000}) {
+    map.flyTo({
+      center: [lng, lat],
+      zoom,
+      bearing,
+      pitch,
+      duration,
+      curve: 1.4,
+      speed: 1.2,
+      easing: t => t,
+      essential: true
+    });
+  }
+
+  document.getElementById('flyBtn').addEventListener('click', () => {
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced) {
+      map.easeTo({
+        center: [target.lng, target.lat],
+        zoom: target.zoom,
+        bearing: target.bearing,
+        pitch: target.pitch,
+        duration: 800
+      });
+    } else {
+      flyToLocation(target);
+    }
+  });
+</script>
+</body>
+</html>
+```
+
+Open the file, click **“Fly to Grand Canyon”**, and watch the smooth flight.
+
+---
+
+### TL;DR
+
+```js
+map.flyTo({
+  center: [lng, lat],
+  zoom: 13,
+  bearing: 30,
+  pitch: 60,
+  duration: 2000,      // 2 s
+  curve: 1.4,
+  speed: 1.2,
+  easing: t => t,
+  essential: true      // respects prefers-reduced-motion
+});
+```
+
+Wrap the call in a button-click handler, add a fallback `easeTo` for reduced-motion users, and you have a polished, accessible navigation experience that follows MapLibre-Cartography best practices. Happy mapping!",PASS,1.00,,All assertions passed,
