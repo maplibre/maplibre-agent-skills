@@ -1,0 +1,1480 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+explicit — GeoJSON vs tiles decision for a real scenario,skills/maplibre-tile-sources/SKILL.md,"I have about 8,000 hiking trail segments stored as GeoJSON, and users need to click a trail to see its name and distance. I also need a basemap showing terrain and roads. How should I set up the data sources in MapLibre — do I need vector tiles, or can I use GeoJSON?
+","**Short answer:**  
+For 8 000 trail-segment features you can start with a plain **GeoJSON source** – it will comfortably sit under the “sweet-spot” (< 2 MB / < 5 000 features) if you keep the geometries reasonably simple. Pair that with a **vector-tile basemap** (terrain + roads) and you’ll have a fast, easy-to-maintain map.  
+
+If you notice any lag on low-end phones, or you expect the trail dataset to grow (more segments, higher-resolution line strings, or you want zoom-dependent styling), switch the trails to **vector tiles** (tippecanoe / Planetiler) – the change is only a few lines in the style.
+
+Below is a step-by-step guide, plus the “what-if” path to vector tiles.
+
+---
+
+## 1️⃣ Architecture overview
+
+| Layer | Source type | Why it fits |
+|-------|-------------|-------------|
+| **Basemap (terrain + roads)** | `vector` (hosted style URL or TileJSON) | Basemaps are always tiled; you get crisp labels, hill-shade, and terrain elevation without shipping huge raster images. |
+| **Hiking trails** | `geojson` (inline or URL) – **initially** | 8 k line features ≈ 1 – 2 MB after modest simplification → fast download, full client-side access to `name` and `distance` properties for pop-ups. |
+| **Optional future** | `vector` (PMTiles, XYZ, or TileJSON) | If the file grows > 5 MB or you need per-zoom styling, generate vector tiles once and serve them the same way as the basemap. |
+
+> **Key point:** MapLibre can request any number of sources in parallel. Having a tiled basemap **and** a GeoJSON overlay does **not** cause any extra rendering penalty.
+
+---
+
+## 2️⃣ Getting the basemap
+
+Pick a free or commercial vector-tile provider that includes terrain/elevation. Some popular options:
+
+| Provider | Terrain? | Roads/labels? | URL pattern (example) |
+|----------|----------|---------------|-----------------------|
+| **OpenFreeMap** | Yes (hillshade) | Yes | `https://free.tilehosting.com/styles/terrain/{z}/{x}/{y}.pbf?key=YOUR_KEY` |
+| **MapTiler** | Yes (DEM) | Yes | `https://api.maptiler.com/maps/terrain/{z}/{x}/{y}.pbf?key=YOUR_KEY` |
+| **Self-hosted** (e.g. using **tileserver-gl** or **PMTiles**) | You can add a `raster-dem` source for hillshade | Same tileset can contain roads/labels | `https://my.tileserver.com/tiles/{z}/{x}/{y}.pbf` |
+
+If you already have a style URL (e.g. `https://api.maptiler.com/maps/terrain/style.json?key=…`) just use that as the **basemap style** and add your own sources on top (see step 4).
+
+---
+
+## 3️⃣ Preparing the trail GeoJSON
+
+1. **Simplify the line strings** – 1 – 2 m tolerance is usually enough for a web map and cuts size dramatically. Tools:  
+   * `mapshaper -simplify 2% -proj wgs84 -o trails_simplified.geojson`  
+   * `ogr2ogr -simplify 2 -f GeoJSON trails_simplified.geojson trails_original.geojson`
+
+2. **Keep only needed properties** – `name` and `distance` (or any other you’ll show). Remove anything else to keep the payload small.
+
+3. **Check the file size** – after simplification it should be **≤ 2 MB**. If it’s still larger, consider splitting into two GeoJSON files (e.g. by region) and load them on demand, or go straight to vector tiles.
+
+4. **Host the file** – put it on the same origin as your web page (or enable CORS). A simple static-file server (GitHub Pages, Netlify, S3 with public read) works fine.
+
+---
+
+## 4️⃣ Wiring the sources in MapLibre
+
+### 4.1 Basemap style (vector)
+
+```javascript
+// 1️⃣ Load the basemap style (terrain + roads)
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://api.maptiler.com/maps/terrain/style.json?key=YOUR_KEY', // <-- vector style URL
+  center: [-122.45, 37.75], // example center
+  zoom: 10
+});
+```
+
+### 4.2 Add the trail GeoJSON source
+
+```javascript
+// 2️⃣ When the map is ready, add the GeoJSON source
+map.on('load', () => {
+  map.addSource('trails', {
+    type: 'geojson',
+    data: '/data/trails_simplified.geojson'   // URL or inline object
+  });
+
+  // 3️⃣ Add a line layer for the trails
+  map.addLayer({
+    id: 'trails-line',
+    type: 'line',
+    source: 'trails',
+    layout: {
+      'line-join': 'round',
+      'line-cap': 'round'
+    },
+    paint: {
+      'line-color': '#ff7f00',
+      'line-width': [
+        'interpolate',
+        ['linear'],
+        ['zoom'],
+        10, 2,
+        14, 5
+      ]
+    }
+  });
+
+  // 4️⃣ Insert the layer *before* the first symbol layer (labels) so labels stay on top
+  const firstSymbol = map.getStyle().layers.find(l => l.type === 'symbol');
+  if (firstSymbol) {
+    map.moveLayer('trails-line', firstSymbol.id);
+  }
+
+  // 5️⃣ Click handler to show name & distance
+  map.on('click', 'trails-line', (e) => {
+    const props = e.features[0].properties;
+    new maplibregl.Popup()
+      .setLngLat(e.lngLat)
+      .setHTML(`<strong>${props.name}</strong><br/>${props.distance} km`)
+      .addTo(map);
+  });
+
+  // Optional: change cursor on hover
+  map.on('mouseenter', 'trails-line', () => map.getCanvas().style.cursor = 'pointer');
+  map.on('mouseleave', 'trails-line', () => map.getCanvas().style.cursor = '');
+});
+```
+
+**Result:**  
+- Basemap tiles are fetched only for the visible viewport.  
+- The 8 k-feature GeoJSON is downloaded once (≈ 1 – 2 MB) and stays in memory, giving instant click/hover interaction.  
+- No extra server-side tile generation is required.
+
+---
+
+## 5️⃣ When to switch to vector tiles (optional future step)
+
+| Trigger | What to do |
+|--------|------------|
+| **File size > 5 MB** or **> 50 k features** (noticeable parse lag on mobile) | Generate a vector-tile set. |
+| **Zoom-dependent styling** (e.g., show only major trails at low zoom, all trails at high zoom) | Encode multiple zoom levels in the tiles. |
+| **Frequent updates** (daily/weekly) and you want to avoid re-downloading the whole GeoJSON each time | Publish incremental tile updates (e.g., via a TileJSON endpoint). |
+
+### 5.1 Quick tip: tippecanoe one-liner
+
+```bash
+tippecanoe \
+  --output=trails.pmtiles \
+  --layer=trails \
+  --minimum-zoom=5 \
+  --maximum-zoom=14 \
+  --drop-densest-as-needed \
+  --simplify-only-low-zoom \
+  trails_simplified.geojson
+```
+
+- **Result:** a single `trails.pmtiles` file (≈ 10–30 MB) that can be served directly from a static host (GitHub Pages, Cloudflare Workers, etc.) using the **PMTiles** protocol.  
+- In MapLibre you then add the source as:
+
+```javascript
+map.addSource('trails', {
+  type: 'vector',
+  url: 'pmtiles://https://my.cdn.com/trails.pmtiles'   // requires maplibre-pmtiles plugin
+});
+map.addLayer({
+  id: 'trails-line',
+  type: 'line',
+  source: 'trails',
+  'source-layer': 'trails',
+  paint: { 'line-color': '#ff7f00', 'line-width': 2 }
+});
+```
+
+(If you don’t want the plugin, serve the tiles as regular XYZ `/{z}/{x}/{y}.pbf`.)
+
+---
+
+## 6️⃣ TL;DR checklist
+
+| ✅ | Action |
+|---|--------|
+| **1** | Simplify your 8 k trail GeoJSON to ≤ 2 MB (keep only `name` & `distance`). |
+| **2** | Host the file with CORS enabled (or embed it inline). |
+| **3** | Use a **vector-tile basemap** (terrain + roads) via a style URL. |
+| **4** | Add the GeoJSON as a `geojson` source, draw a `line` layer, and attach a click-popup. |
+| **5** | Insert the trail layer before the first `symbol` layer so labels stay on top. |
+| **6** | Test on a low-end device; if parsing > 2 s, consider generating vector tiles with tippecanoe. |
+| **7** | (Optional) If you ever need offline or massive scaling, switch to a PMTiles or XYZ vector-tile source – the rest of the style stays unchanged. |
+
+---
+
+### Gotchas & best-practice notes
+
+* **CORS** – Vector-tile basemaps and GeoJSON must be served with `Access-Control-Allow-Origin:*` (or your domain). Most public providers already do this.
+* **Attribution** – Keep the basemap provider’s attribution in the map UI; your trail data may have its own copyright notice.
+* **Feature querying** – With GeoJSON you get the full feature object on click (`e.features[0].properties`). With vector tiles you’ll only get the properties you chose to keep in the tile (so include `name` and `distance` when you generate them).
+* **Terrain rendering** – If you want 3-D hills, add a `raster-dem` source (e.g., MapTiler DEM) and enable `map.setTerrain({source: 'dem', exaggeration: 1.5})`. This works alongside the vector basemap and GeoJSON overlay without any extra code.
+
+---
+
+**Bottom line:**  
+Start with a **GeoJSON source** for the 8 000 trail segments – it’s the simplest, fastest to set up, and fully meets your “click-to-show name & distance” requirement. Pair it with a **vector-tile basemap** for terrain and roads. Keep an eye on file size and mobile performance; if you cross the ~5 MB / ~50 k-feature threshold, migrate the trails to vector tiles using tippecanoe or Planetiler. This gives you a scalable path without having to rebuild the whole map architecture later.",PASS,1.00,,All assertions passed,
+implicit — dataset outgrew GeoJSON without the user naming tiles,skills/maplibre-tile-sources/SKILL.md,"My parcel layer is a 180 MB GeoJSON file with around 400,000 polygons. The browser hangs for ages on load and sometimes the tab just dies. I've already tried minifying the JSON. What now?
+","### TL;DR  
+Your 180 MB / ≈ 400 k-polygon GeoJSON is far beyond the practical limits for a **`geojson` source** (see the “Crash zone” in the skill). The only sane way to get it into a MapLibre map is to **tile it** (vector tiles are the default choice) and then add that tile source to the style.  
+
+Below is a step-by-step “what-now” plan that covers:
+
+1. **Why GeoJSON can’t work** – the performance thresholds that are being hit.  
+2. **How to shrink the data** – geometry simplification, precision reduction, optional splitting.  
+3. **How to turn the data into vector tiles** – tippecanoe / Planetiler / other tools, PMTiles for static hosting, or a live tile server.  
+4. **How to wire the tiles into MapLibre** – source definition, layer ordering, sprite/glyph considerations.  
+5. **When you might still prefer raster tiles** – a fallback if you can’t keep the data vector-friendly.  
+6. **Quick checklist** – what you need to verify before you ship.
+
+---
+
+## 1. Why the GeoJSON approach is doomed
+
+| Metric | Your file | GeoJSON “sweet spot” | What happens |
+|--------|-----------|----------------------|--------------|
+| Size   | 180 MB    | < 2 MB               | Browser must download 90× the recommended amount. |
+| Features | ~400 k   | < 5 k                | Parsing & building the internal feature index takes seconds-to-minutes; memory spikes → tab crash. |
+| Interaction | click/hover, styling | fine | The UI thread is blocked while the JSON is parsed; on mobile it often OOMs. |
+
+The MapLibre spec itself warns that **GeoJSON is only for small, interactive datasets**. Anything above ~20 MB (≈ 50 k features) is already “lag zone”, and > 50 MB is “crash zone”. Your file is well into the crash zone, so the only realistic fix is to **serve the data as tiles**.
+
+---
+
+## 2. Shrink the data *before* tiling (optional but highly recommended)
+
+Even though tiling will slice the data into small chunks, the **size of the source GeoJSON** still matters for the tiling step (and for any future re-generation). Run these preprocessing steps once, then keep the reduced file as your master source.
+
+| Tool | Command | What it does | Why it helps |
+|------|---------|--------------|--------------|
+| **mapshaper** (Node or CLI) | `mapshaper input.geojson -simplify dp 10% -precision 5 -o reduced.geojson` | Simplifies geometry using the Douglas-Peucker algorithm, drops coordinate precision to 5 decimal places (~1 m at the equator). | Reduces vertex count dramatically; vector-tile size is roughly proportional to vertex count. |
+| **ogr2ogr** (GDAL) | `ogr2ogr -simplify 0.0001 reduced.geojson input.geojson` | Same idea, but you can control tolerance in map units. | Good for metric-based simplification (e.g., 0.5 m). |
+| **geojson-hint** (validation) | `geojsonhint reduced.geojson` | Checks for invalid geometries that can break tilers. | Prevents silent tile-generation failures. |
+
+> **Tip:** Keep a *high-resolution* master copy (e.g., a shapefile or a PostGIS table) and generate the simplified version as part of your tile-build pipeline. That way you can re-create tiles when you need more detail later.
+
+---
+
+## 3. Turn the (simplified) GeoJSON into **vector tiles**
+
+### 3.1. Choose a tiler
+
+| Tiler | When to use | Quick start |
+|-------|-------------|-------------|
+| **tippecanoe** (Felt) | Small-to-medium datasets (up to a few hundred GB of source data). Works directly on GeoJSON/NDJSON. | `tippecanoe -o parcels.pmtiles --maximum-zoom=14 --minimum-zoom=5 --drop-densest-as-needed --simplify-only-low-zoom --no-feature-limit --no-tile-size-limit reduced.geojson` |
+| **Planetiler** (Java/Kotlin) | Very large or frequently updated OSM-style pipelines; supports custom attribute processing. | Follow the “quick-start” in the repo – it reads GeoJSON/Parquet and writes an MBTiles/PMTiles archive. |
+| **tilemaker** (C++) | Simple conversion of GeoJSON/OSM PBF to vector tiles, minimal dependencies. | `tilemaker --input reduced.geojson --output parcels.mbtiles --config config.json` |
+| **PMTiles** (static archive) | You want a single-file, CDN-friendly distribution (no server). | Any of the above can output `*.pmtiles` (`--output=parcels.pmtiles`). |
+
+> **Why tippecanoe is usually the fastest path** – it’s purpose-built for GeoJSON → MVT, supports on-the-fly simplification per-zoom, and can write directly to the **PMTiles** format (a single-file archive that can be served via a static CDN or a tiny Node/Go server).
+
+### 3.2. Recommended tippecanoe flags for a 400 k-polygon layer
+
+```bash
+# Convert to PMTiles (single file) with sensible defaults
+tippecanoe \
+  --output parcels.pmtiles \
+  --layer parcels \
+  --minimum-zoom=5 \
+  --maximum-zoom=14 \
+  --drop-densest-as-needed \
+  --simplify-only-low-zoom \
+  --no-feature-limit \
+  --no-tile-size-limit \
+  --force \
+  reduced.geojson
+```
+
+| Flag | Reason |
+|------|--------|
+| `--minimum-zoom=5` | No need to render tiny parcels at world-scale; saves tile count. |
+| `--maximum-zoom=14` | 14 is usually enough for parcel-level detail; higher zooms explode tile count. |
+| `--drop-densest-as-needed` | If a tile would exceed the 500 KB MVT limit, tippecanoe will drop the least-important features (you can tune with `--drop-rate`). |
+| `--simplify-only-low-zoom` | Aggressive simplification only on low-zoom tiles, preserving detail where you need it. |
+| `--no-feature-limit` / `--no-tile-size-limit` | Let tippecanoe decide what to drop; you’ll get a warning if a tile is still too big. |
+| `--force` | Overwrites any existing file. |
+
+**Result:** a `parcels.pmtiles` file that is typically **10–30 MB** (far smaller than 180 MB) and contains all zoom-levels you need.
+
+### 3.3. Hosting the tiles
+
+| Option | How to serve | When it makes sense |
+|--------|--------------|---------------------|
+| **Static CDN (e.g., Cloudflare, Netlify, Vercel)** | Upload `parcels.pmtiles` and serve it with `Content-Type: application/vnd.mapbox-vector-tile`. Use the **MapLibre-GL-PMTiles** plugin (or the built-in support in MapLibre ≥ 2.0). | You have a fixed dataset, no frequent updates, want zero-maintenance hosting. |
+| **PMTiles server (Node/Go)** | `npx pmtiles serve parcels.pmtiles` (Node) or `pmtiles serve parcels.pmtiles` (Go). | You need a tiny HTTP endpoint but don’t want a full tile server stack. |
+| **TileServer-GL / Tileserver-PHP** | Convert to MBTiles (`tippecanoe -o parcels.mbtiles …`) then run `docker run -p 80:80 -v $(pwd):/data maptiler/tileserver-gl`. | You already run a tile-server for other layers and want a standard XYZ/TileJSON endpoint. |
+| **Self-hosted vector-tile service (e.g., TileServer-GL, t-rex, pg_tileserv)** | Load the MBTiles/PMTiles into the service. | You need dynamic styling, per-user filtering, or you already have a PostGIS backend. |
+
+**Important:** Whichever endpoint you expose must return **TileJSON** (or a simple XYZ URL) that MapLibre can consume. For a PMTiles file served by the `pmtiles` server, the URL looks like:
+
+```
+https://my.cdn.com/tiles/parcels.pmtiles/{z}/{x}/{y}.pbf
+```
+
+or, if you use the built-in PMTiles loader:
+
+```js
+map.addSource('parcels', {
+  type: 'vector',
+  url: 'pmtiles://https://my.cdn.com/tiles/parcels.pmtiles'
+});
+```
+
+---
+
+## 4. Wire the vector-tile source into your MapLibre style
+
+### 4.1. Minimal source definition
+
+```javascript
+map.addSource('parcels', {
+  type: 'vector',
+  url: 'pmtiles://https://my.cdn.com/tiles/parcels.pmtiles' // or a TileJSON URL
+});
+```
+
+### 4.2. Add a layer (example: fill polygons)
+
+```javascript
+map.addLayer({
+  id: 'parcels-fill',
+  type: 'fill',
+  source: 'parcels',
+  'source-layer': 'parcels', // name you gave with --layer in tippecanoe
+  paint: {
+    'fill-color': '#0066ff',
+    'fill-opacity': 0.4
+  }
+});
+```
+
+### 4.3. Insert the layer **before** the first symbol layer (so labels stay on top)
+
+```javascript
+// Find the first symbol layer in the basemap style
+let firstSymbolId;
+for (const layer of map.getStyle().layers) {
+  if (layer.type === 'symbol') { firstSymbolId = layer.id; break; }
+}
+
+// Insert just before it
+map.addLayer(parcelsLayer, firstSymbolId);
+```
+
+> **Why this matters:** If you append your layer at the end, it will cover the basemap’s road/label symbols, making the map unreadable.
+
+### 4.4. Enable feature interaction (click/hover)
+
+```javascript
+map.on('click', 'parcels-fill', (e) => {
+  const props = e.features[0].properties;
+  new maplibregl.Popup()
+    .setLngLat(e.lngLat)
+    .setHTML(`<strong>Parcel ID:</strong> ${props.id}<br>
+              <strong>Owner:</strong> ${props.owner}`)
+    .addTo(map);
+});
+```
+
+Because the data is now **vector**, you retain full interactivity without any extra server calls.
+
+---
+
+## 5. When raster tiles might still be a fallback
+
+If you cannot afford the extra build step or you need to display **imagery** (e.g., orthophotos) that you already have as raster tiles, you can overlay a raster source and keep the parcels as vector:
+
+```javascript
+map.addSource('ortho', {
+  type: 'raster',
+  tiles: ['https://my.cdn.com/ortho/{z}/{x}/{y}.png'],
+  tileSize: 256
+});
+map.addLayer({ id: 'ortho', type: 'raster', source: 'ortho' }, 'parcels-fill');
+```
+
+Raster tiles are larger (often 2–5× the size of equivalent vector tiles) and **cannot be styled or queried**, but they are trivial to generate from existing imagery.
+
+---
+
+## 6. Quick “What-to-do” checklist
+
+| ✅ | Action |
+|----|--------|
+| **1** | Run `mapshaper` (or GDAL) to simplify geometry & reduce coordinate precision. Keep the simplified file as `parcels_simplified.geojson`. |
+| **2** | Generate vector tiles with tippecanoe (or Planetiler) → `parcels.pmtiles`. Use the flags above to keep tile size ≤ 500 KB and zoom range appropriate for parcels. |
+| **3** | Choose a hosting method: <br>• **Static CDN** + `pmtiles://` URL (recommended for a fixed dataset) <br>• **pmtiles server** for a tiny dynamic endpoint <br>• **TileServer-GL** if you already run a tile server. |
+| **4** | Add the source to your MapLibre style (`type: 'vector'`). |
+| **5** | Add a fill (or line) layer, inserting it **before** the first symbol layer of the basemap. |
+| **6** | Test interaction (click/hover) and performance on desktop + mobile. |
+| **7** | (Optional) If you also need satellite imagery, add a raster source and place it **below** the parcel layer. |
+| **8** | Verify attribution & licensing for the basemap and for your parcel data (especially if you ever merge them into a single tileset – see the “single source” note in the skill). |
+| **9** | Deploy and monitor tile-request counts (MapLibre will request only the tiles that intersect the viewport). |
+
+---
+
+## 7. Bonus: Using PMTiles in a **Leaflet** app
+
+If you have a legacy Leaflet map and want to keep it, you can still display the vector tiles via the **MapLibre-GL-Leaflet** plugin:
+
+```javascript
+// 1. Create a MapLibre map instance (no container needed)
+const glMap = new maplibregl.Map({
+  container: document.createElement('div'), // dummy
+  style: {
+    version: 8,
+    sources: {
+      parcels: {
+        type: 'vector',
+        url: 'pmtiles://https://my.cdn.com/tiles/parcels.pmtiles'
+      }
+    },
+    layers: [{
+      id: 'parcels-fill',
+      type: 'fill',
+      source: 'parcels',
+      'source-layer': 'parcels',
+      paint: { 'fill-color': '#0066ff', 'fill-opacity': 0.4 }
+    }]
+  },
+  interactive: false,
+  preserveDrawingBuffer: true
+});
+
+// 2. Add it as a Leaflet layer
+L.maplibreGL({
+  map: glMap
+}).addTo(leafletMap);
+```
+
+Now your Leaflet UI (markers, popups, etc.) stays intact, while the heavy parcel data is rendered by MapLibre GL under the hood.
+
+---
+
+## 8. TL;DR Recap
+
+| Problem | Solution |
+|---------|----------|
+| 180 MB GeoJSON → browser hangs / crashes | **Tile it**. Simplify → tippecanoe → PMTiles (≈ 10–30 MB). |
+| Need interactivity (click/hover) | Vector tiles keep features queryable. |
+| Want a single-file deployment | Use **PMTiles** and serve it via a CDN or the `pmtiles://` loader. |
+| Already have a raster basemap | Keep raster source for imagery, add vector parcel source on top. |
+| Still on Leaflet | Use **MapLibre-GL-Leaflet** plugin or migrate the whole map to MapLibre. |
+
+Once you have the vector-tile source in place, the browser only ever downloads a few kilobytes per tile (usually < 50 KB), the UI stays responsive, and you retain full styling and interaction capabilities. 🎉
+
+If you hit any snags while running tippecanoe (e.g., “tile size exceeds limit”), drop the `--no-tile-size-limit` flag and let tippecanoe automatically prune the densest features, or increase the `--maximum-zoom` to push detail to higher zoom levels where fewer features overlap.  
+
+Happy tiling! 🚀",PASS,1.00,,All assertions passed,
+anti-pattern — merging basemap and application data into one tileset,skills/maplibre-tile-sources/SKILL.md,"I want my roads, water, labels, and my own delivery-zone polygons all in a single vector tileset so the map only hits one source. What's the best pipeline to merge OpenStreetMap data with my polygons and build that combined tileset?
+","**Short answer:**  
+For almost every web-map you’ll get a better, more maintainable result by **keeping the basemap (roads, water, labels) as one vector source and your delivery-zone polygons as a second source** (GeoJSON or its own vector tiles). MapLibre can request both sources in parallel with no performance penalty, and you keep the basemap up-to-date, avoid licensing headaches, and can style the two layers independently.
+
+If you truly need a *single* tileset (e.g., an offline package that must contain everything), the pipeline is:
+
+1. **Obtain an OSM extract** that covers the area you need.  
+2. **Add your delivery-zone polygons** to that extract.  
+3. **Generate a combined vector-tile set** (MBTiles or PMTiles) from the merged data.  
+
+Below is a concise “tool-chain” overview, not a full script, together with the caveats you should be aware of.
+
+---
+
+## 1️⃣ Why “one source” is usually the wrong choice
+
+| Reason | What happens if you merge everything |
+|--------|--------------------------------------|
+| **Regeneration cost** | Every time a delivery-zone polygon changes you must rebuild the whole tileset (including the entire OSM basemap). |
+| **Basemap upgrades** | You lose the ability to swap to a newer basemap style or a higher-resolution OSM extract without rebuilding. |
+| **Attribution & licensing** | The combined tileset now contains OSM data, so you must carry OSM’s attribution and any other source attributions inside the tileset and honor redistribution rules. |
+| **Styling flexibility** | With a single source you cannot change the basemap style (e.g., switch from a light to a dark theme) without rebuilding the tiles. |
+| **Network cost** | MapLibre already fetches multiple sources concurrently; there is no per-source rendering penalty. Published basemap styles routinely list 3-5 sources. |
+
+**Result:** In most production apps the “two-source pattern” is the standard, recommended approach.
+
+---
+
+## 2️⃣ The two-source pattern (recommended)
+
+```javascript
+// 1️⃣ Basemap – vector tiles from a provider (e.g. MapTiler, OpenFreeMap, your own tile server)
+map.addSource('basemap', {
+  type: 'vector',
+  url: 'https://example.com/tiles/basemap.json'   // TileJSON pointing to .pbf tiles
+});
+
+// 2️⃣ Delivery zones – either a GeoJSON file (if < 2 MB / < 5 k features) or your own vector tiles
+map.addSource('delivery-zones', {
+  type: 'geojson',          // or 'vector' + url to your own tileset
+  data: '/data/delivery-zones.geojson'
+});
+
+// Add layers that draw the zones *under* the label layer of the basemap
+map.addLayer({
+  id: 'zones-fill',
+  type: 'fill',
+  source: 'delivery-zones',
+  paint: { 'fill-color': '#ff6600', 'fill-opacity': 0.3 }
+});
+```
+
+*Advantages*:  
+* No need for a tile server for the zones if they stay small.  
+* You can update zones instantly (just replace the GeoJSON).  
+* The basemap can be swapped, versioned, or styled independently.
+
+---
+
+## 3️⃣ If you really need a single combined tileset (offline / air-gapped)
+
+### 3.1 Data preparation
+
+| Step | Tool | What it does |
+|------|------|--------------|
+| **Download OSM extract** | `osmconvert`, `osmfilter`, or a provider like Geofabrik | Get a `.pbf` (or `.osm.xml`) covering your region. |
+| **Convert your polygons to OSM format** | `ogr2ogr` (GeoJSON → OSM XML) or `osmium` | Turn your delivery-zone GeoJSON into OSM-compatible features (e.g., `landuse=delivery_zone`). |
+| **Merge the two datasets** | `osmium merge` or `osmconvert --merge` | Produce a single OSM file that contains both the original OSM data and your added polygons. |
+| **(Optional) Tag cleanup / simplification** | `osmfilter`, `osmium tags-filter` | Remove tags you don’t need, simplify geometries, or enforce a consistent schema. |
+
+**Example merge command (using `osmium`):**
+
+```bash
+osmium merge osm-extract.pbf delivery-zones.osm.pbf -o merged.osm.pbf
+```
+
+### 3.2 Tile generation
+
+| Tool | Typical use-case | Key options for a combined tileset |
+|------|------------------|------------------------------------|
+| **tippecanoe** (Felt) | Small-to-medium GeoJSON → MBTiles | `tippecanoe -o combined.mbtiles --layer=roads --layer=water --layer=labels --layer=delivery_zones merged.osm.pbf` |
+| **Planetiler** (onthegomap) | Large-scale OSM + custom data → MBTiles/PMTiles | Write a small Java/Kotlin plugin that reads the merged OSM file and adds a custom layer for your polygons. |
+| **tilemaker** | Fast OSM → vector tiles (no custom layers) | Use `--input merged.osm.pbf --output combined.pmtiles`. You can add a custom Lua script to inject your polygons. |
+
+**Typical tippecanoe workflow (if you have GeoJSON for the zones):**
+
+```bash
+# 1️⃣ Convert OSM extract to GeoJSON (optional, tippecanoe can read .pbf directly)
+osmium export merged.osm.pbf -f geojson -o osm.geojson
+
+# 2️⃣ Concatenate with your zones (both GeoJSON)
+jq -s 'flatten' osm.geojson delivery-zones.geojson > all.geojson
+
+# 3️⃣ Build the tileset
+tippecanoe \
+  --output=combined.mbtiles \
+  --layer=basemap \
+  --layer=delivery_zones \
+  --maximum-zoom=14 \
+  --minimum-zoom=0 \
+  --drop-densest-as-needed \
+  all.geojson
+```
+
+*Tip:* Use `--drop-densest-as-needed` and `--simplify-only-low-zooms` to keep tile size reasonable.
+
+### 3.3 Hosting the single tileset
+
+| Option | How to serve |
+|--------|--------------|
+| **Static file** | Serve the `.mbtiles` or `.pmtiles` file via a CDN and use the **PMTiles** protocol (`maplibre-gl-js` 2.4+ supports it natively). |
+| **Tile server** | Run **tileserver-gl**, **tileserver-php**, or **t-rex** pointing at the MBTiles file. |
+| **Embedded** | Load the file into the browser with `fetch` + `pmtiles` library and add a `vector` source with `url: 'pmtiles://combined.pmtiles'`. |
+
+### 3.4 Caveats you must accept
+
+1. **Full rebuild** whenever any delivery-zone polygon changes.  
+2. **Attribution** – you must embed OSM attribution in the style (e.g., a `text-field` in a symbol layer) and ensure you comply with the OSM license for redistribution.  
+3. **No independent basemap upgrades** – you’ll be stuck with the OSM snapshot you used.  
+4. **Tile size** – even with tippecanoe’s compression, a global-scale combined tileset can be several hundred MB; plan storage and bandwidth accordingly.  
+5. **Complexity** – maintaining a custom pipeline (extract → merge → tile) is more work than using a hosted basemap style.
+
+---
+
+## 4️⃣ TL;DR Decision tree
+
+```
+Is your delivery-zone data < 2 MB (≈5 k features) ?
+ ├─ Yes → Use a GeoJSON source (no tile server needed). Keep basemap separate.
+ └─ No
+     ├─ Do you need offline-only, single-file delivery?
+     │    ├─ Yes → Follow the “single combined tileset” pipeline above.
+     │    └─ No → Keep basemap as a vector source and publish your zones as
+     │           a separate vector tileset (tippecanoe/Planetiler → MBTiles/PMTiles).
+```
+
+---
+
+## 5️⃣ Resources & Docs
+
+| Topic | Link |
+|-------|------|
+| **MapLibre source wiring** (how to add multiple sources) | <https://github.com/maplibre/maplibre-agent-skills/blob/main/maplibre-source-wiring/SKILL.md> |
+| **Tippecanoe documentation** | <https://github.com/felt/tippecanoe> |
+| **Planetiler quick-start** | <https://github.com/onthegomap/planetiler> |
+| **PMTiles spec & JS loader** | <https://github.com/protomaps/PMTiles> |
+| **OSM data tools (osmium, osmconvert)** | <https://osmcode.org/osmium-tool/> |
+| **OpenStreetMap licensing** | <https://www.openstreetmap.org/copyright> |
+| **MapLibre GL JS style spec – sources** | <https://maplibre.org/maplibre-style-spec/sources/> |
+
+---
+
+### Bottom line
+
+- **Most apps:** *Basemap vector source* + *your own GeoJSON or vector source* → simple, up-to-date, low maintenance.  
+- **Only for offline/air-gapped bundles:** merge OSM + your polygons, then generate a single MBTiles/PMTiles file with **tippecanoe** or **Planetiler**, host it as a static file or via a lightweight tile server, and remember the licensing/maintenance trade-offs.
+
+Feel free to ask for a more detailed step-by-step for any of the tools above, or for help wiring the two-source style in MapLibre!",PASS,1.00,,All assertions passed,
+"negative — small dataset, no tile server needed",skills/maplibre-tile-sources/SKILL.md,"I'm building a store locator for about 50 locations across the US. Do I need to set up a vector tile server for this?
+","**Short answer:** No – 50 points is far below the size where a vector-tile server becomes worthwhile. A simple **GeoJSON source** (inline or fetched from a static file) will load instantly, let you query each store for clicks/hover, and requires no tile infrastructure.
+
+---
+
+## Why GeoJSON is the right choice for ~50 US locations
+
+| Metric | Typical value for your case | What MapLibre does |
+|--------|----------------------------|--------------------|
+| **Feature count** | 50 | < 5 000 → “sweet-spot” range |
+| **File size** | < 100 KB (even with a few properties) | Loads in < 100 ms on most connections |
+| **Parsing time** | Negligible (sub-10 ms) | No noticeable UI lag |
+| **Interactivity** | Full client-side access to properties, styling, pop-ups | Directly supported by `geojson` source |
+| **Update frequency** | Likely occasional (add/remove stores) | You can just replace the GeoJSON file or edit the inline object – no tile rebuild needed |
+
+The **GeoJSON performance thresholds** in the skill state:
+
+| Range | Size / features | Behaviour |
+|------|----------------|-----------|
+| Sweet spot | < 2 MB / < 5 000 features | Instant load, smooth interaction |
+| Lag zone | 5–20 MB / up to ~50 000 features | 1–3 s parse delay |
+| Crash zone | > 50 MB / > 100 000 features | Browser may freeze |
+
+Your dataset sits comfortably in the *sweet spot*.
+
+---
+
+## How to add the store locations
+
+### 1. Prepare a GeoJSON file (e.g. `stores.geojson`)
+
+```json
+{
+  ""type"": ""FeatureCollection"",
+  ""features"": [
+    {
+      ""type"": ""Feature"",
+      ""properties"": {
+        ""name"": ""Main Street Store"",
+        ""address"": ""123 Main St, Anytown, NY"",
+        ""phone"": ""555-123-4567""
+      },
+      ""geometry"": {
+        ""type"": ""Point"",
+        ""coordinates"": [-73.9857, 40.7484]   // lon, lat
+      }
+    }
+    // …repeat for the other 49 stores…
+  ]
+}
+```
+
+*Tip:* Keep coordinates to 5-6 decimal places (≈ 10 cm precision). That reduces file size without affecting visual quality.
+
+### 2. Add the source and layer in your MapLibre style
+
+```javascript
+// Assuming you already have a MapLibre map instance `map`
+map.addSource('stores', {
+  type: 'geojson',
+  data: '/data/stores.geojson'   // or `data: myGeojsonObject` for inline data
+});
+
+map.addLayer({
+  id: 'store-points',
+  type: 'circle',
+  source: 'stores',
+  paint: {
+    'circle-radius': 6,
+    'circle-color': '#ff6600',
+    'circle-stroke-width': 1,
+    'circle-stroke-color': '#fff'
+  }
+});
+
+// Optional: a label layer
+map.addLayer({
+  id: 'store-labels',
+  type: 'symbol',
+  source: 'stores',
+  layout: {
+    'text-field': ['get', 'name'],
+    'text-font': ['Open Sans Bold', 'Arial Unicode MS Bold'],
+    'text-size': 12,
+    'text-offset': [0, 1.2],
+    'text-anchor': 'top'
+  },
+  paint: {
+    'text-color': '#000'
+  }
+});
+```
+
+### 3. Interaction (click/hover)
+
+```javascript
+map.on('click', 'store-points', (e) => {
+  const props = e.features[0].properties;
+  new maplibregl.Popup()
+    .setLngLat(e.lngLat)
+    .setHTML(`
+      <strong>${props.name}</strong><br/>
+      ${props.address}<br/>
+      ${props.phone}
+    `)
+    .addTo(map);
+});
+```
+
+All of the above works with **any basemap** you like—just add a vector-tile basemap style URL (e.g. from MapTiler, OpenFreeMap, or your own) and then overlay the GeoJSON source. No extra server is required.
+
+---
+
+## When you *would* consider a vector-tile server
+
+| Situation | Why tiles help |
+|-----------|----------------|
+| **> 100 000 features** or **> 50 MB** GeoJSON | Browser parsing becomes heavy; tiles load only what’s visible. |
+| **Zoom-dependent styling** (e.g., show only city-level points at low zoom, detailed points at high zoom) | Tiles can contain different levels of detail per zoom. |
+| **Frequent updates** to a very large dataset (e.g., daily OSM-style edits) | Regenerating a single GeoJSON file each time is inefficient; tile pipelines can incrementally update. |
+| **Offline / air-gapped deployment** where you need a single archive | A PMTiles or MLT archive can be bundled and read locally. |
+
+If any of those become true later, you can switch to a vector-tile source without changing the rest of your style—just replace the `geojson` source with a `vector` source that points at your tile endpoint.
+
+---
+
+## TL;DR checklist for your store locator
+
+- ✅ **Use a `geojson` source** (static file or inline object).  
+- ✅ No tile server, no extra build steps.  
+- ✅ Combine with any vector-tile basemap style URL for context.  
+- ✅ Keep the GeoJSON under a few hundred KB (50 points will be far smaller).  
+- ✅ If you ever cross the 5 000-feature / 2 MB threshold, revisit the tile option.
+
+That’s all you need to get a fast, interactive store locator up and running today. Happy mapping!",PASS,1.00,,All assertions passed,
+"implicit — georeferencing a scanned image, not a tile or GeoJSON source",skills/maplibre-tile-sources/SKILL.md,"I have a scanned 1920s map of my city as a JPG, and I know the lat/lon coordinates of its four corners. I want to overlay it on my MapLibre map at the correct location and let users toggle its opacity. What's the right way to add this?
+","**Short answer**
+
+Use an **`image` source** (a single georeferenced raster) and a **`raster` layer** that points at that source.  
+Give the source the four corner coordinates (lon-lat order: top-left, top-right, bottom-right, bottom-left).  
+Control the opacity with the layer’s `raster-opacity` paint property – you can change it later with `map.setPaintProperty()` or bind it to a UI toggle.
+
+Below is a complete, copy-and-paste-ready example that shows:
+
+1. How to host the JPG so the browser can fetch it (CORS-friendly).  
+2. How to add the source and layer.  
+3. How to add a simple checkbox that toggles opacity between 0 % and 70 %.
+
+---
+
+## 1. Prepare the image
+
+| What you need | Why it matters |
+|---------------|----------------|
+| **A publicly reachable URL** (or a same-origin path) for the JPG. | MapLibre fetches it with a normal `GET`. If the image lives on another domain, the server must send `Access-Control-Allow-Origin:*` (or your domain). |
+| **The four corner coordinates** in *lon/lat* (WGS-84, EPSG:4326). | MapLibre expects the coordinates in that order and will internally re-project them to Web Mercator (EPSG:3857). |
+| **(Optional) Image size** – keep it reasonable (≤ 5 k px on the longest side) to avoid a huge download. | The image is transferred once, so a few MB is fine for a city-scale historic map. |
+
+If you only have the image on disk, upload it to a static-file host (GitHub Pages, Netlify, S3, your own web server, etc.) and make sure CORS is allowed.
+
+---
+
+## 2. Add the source & layer in MapLibre GL JS
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>Historic map overlay</title>
+  <script src=""https://unpkg.com/maplibre-gl@4.4.0/dist/maplibre-gl.js""></script>
+  <link href=""https://unpkg.com/maplibre-gl@4.4.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <style>
+    body { margin:0; padding:0; }
+    #map { position:absolute; top:0; bottom:0; width:100%; }
+    #ui { position:absolute; top:10px; left:10px; background:#fff; padding:8px; border-radius:4px; }
+  </style>
+</head>
+<body>
+<div id=""map""></div>
+<div id=""ui"">
+  <label><input type=""checkbox"" id=""toggleOpacity"" checked> Show historic map</label>
+</div>
+
+<script>
+  // 1️⃣ Initialise the base map (any style you like)
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://demotiles.maplibre.org/style.json', // e.g. OpenStreetMap basemap
+    center: [ -122.4194, 37.7749 ], // example: San Francisco
+    zoom: 12
+  });
+
+  // 2️⃣ Wait until the style is loaded before adding our own source/layer
+  map.on('style.load', () => {
+    // ---- 2️⃣ Add the image source -------------------------------------------------
+    map.addSource('historic-map', {
+      type: 'image',
+      url: 'https://example.com/historic-1920s-city.jpg', // <-- replace with your URL
+      // Corner coordinates in lon/lat order:
+      //   top-left, top-right, bottom-right, bottom-left
+      coordinates: [
+        [ -122.5150, 37.8100 ], // top-left
+        [ -122.3550, 37.8100 ], // top-right
+        [ -122.3550, 37.7000 ], // bottom-right
+        [ -122.5150, 37.7000 ]  // bottom-left
+      ]
+    });
+
+    // ---- 3️⃣ Add a raster layer that uses the source -----------------------------
+    map.addLayer({
+      id: 'historic-layer',
+      type: 'raster',
+      source: 'historic-map',
+      paint: {
+        // Start semi-transparent so the basemap is still visible
+        'raster-opacity': 0.7
+      }
+    });
+  });
+
+  // 4️⃣ UI: toggle opacity with a checkbox ---------------------------------------
+  const checkbox = document.getElementById('toggleOpacity');
+  checkbox.addEventListener('change', (e) => {
+    const opacity = e.target.checked ? 0.7 : 0.0; // 0 % = invisible
+    map.setPaintProperty('historic-layer', 'raster-opacity', opacity);
+  });
+</script>
+</body>
+</html>
+```
+
+### What the code does
+
+| Step | Explanation |
+|------|-------------|
+| **`type: 'image'`** | Declares a single georeferenced raster. No tiling is involved – the whole JPG is fetched once. |
+| **`coordinates: [...]`** | Four corner points in **lon/lat** order. MapLibre internally projects them to Web Mercator, so the image appears exactly where you want it. |
+| **`type: 'raster'` layer** | Renders the image source. The layer can be styled (opacity, brightness, contrast, hue-rotate, etc.) via the `paint` object. |
+| **`raster-opacity`** | Controls transparency. Changing it with `setPaintProperty` is cheap and instantly reflected on the map. |
+| **Checkbox UI** | Demonstrates a simple way to let users turn the historic map on/off. You can replace this with a slider, a range input, or any UI framework you prefer. |
+
+---
+
+## 3. Things to keep in mind
+
+| Topic | Details / Tips |
+|-------|----------------|
+| **Image size & bandwidth** | The image is downloaded **once** (unless the user reloads the page). For a city-scale map, 1–5 MB is typical and works fine on most broadband connections. If the file is > 10 MB, consider compressing it (JPEG quality 70–80) or slicing it into tiles (see the *image-tiles* pattern in the `maplibre-pmtiles-patterns` skill). |
+| **CORS** | If the JPG lives on a different origin, the server must send `Access-Control-Allow-Origin:*` (or your domain). Otherwise the browser will block the request and the layer will stay blank. |
+| **Projection accuracy** | MapLibre assumes the coordinates are in EPSG:4326 (lon/lat) and projects them to EPSG:3857. If your historic map was originally drawn in a local projection, you must first re-project the corner points to WGS-84. Tools like **GDAL** (`gdaltransform`) or online converters can help. |
+| **Opacity range** | `raster-opacity` accepts values from `0` (fully transparent) to `1` (fully opaque). You can also animate it with `map.easeTo({})` or a UI slider for a “fade-in” effect. |
+| **Interaction** | The raster layer itself is not queryable (you can’t click a polygon inside the JPG). If you need feature-level interaction, you’ll have to digitize the historic features into a vector format (GeoJSON or vector tiles) and add them as a separate source. |
+| **Multiple historic maps** | If you later want to overlay several historic sheets, just add more `image` sources and raster layers, each with its own `id`. You can toggle each independently. |
+| **Offline / air-gapped** | Because the image is a single file, you can bundle it with your app (e.g., in an Electron build or a Service Worker cache) for offline use. No tile server is required. |
+
+---
+
+## 4. Quick checklist before you ship
+
+1. **Host the JPG** on a URL that serves the correct `Content-Type: image/jpeg` and allows CORS.  
+2. **Verify the corner coordinates** (lon/lat) are correct – a quick test is to open the map, enable the layer, and see if the image lines up with known streets or landmarks.  
+3. **Add the `image` source** with those coordinates.  
+4. **Add a `raster` layer** that references the source and set an initial `raster-opacity`.  
+5. **Expose a UI control** (checkbox, slider, button) that calls `map.setPaintProperty('historic-layer', 'raster-opacity', value)`.  
+6. **Test on desktop and mobile** – ensure the image loads quickly and the opacity toggle feels responsive.  
+
+That’s it! With just a few lines of code you can place a scanned 1920s city map over a modern basemap, let users turn it on/off, and keep the whole thing lightweight and easy to maintain. Happy mapping!",PASS,1.00,,All assertions passed,
+"explicit — vector tiles for a restylable basemap, not raw performance",skills/maplibre-tile-sources/SKILL.md,"I want to offer both a light and dark theme for my basemap, switchable at runtime, without hosting two separate sets of tiles. What tile type should my basemap use?
+","**Use **`vector` **tiles for the basemap.**  
+
+### Why a vector source lets you toggle light / dark themes without a second tile set
+
+| Tile type | What changes when you switch themes | What you have to host |
+|-----------|--------------------------------------|-----------------------|
+| **Vector** | Only the **style JSON** (or the style objects you apply at runtime) changes – the underlying tile data (geometry + attributes) stays the same. | One TileJSON / PMTiles / XYZ endpoint that serves the same vector tiles for every theme. |
+| **Raster** | The **image tiles themselves** must be different for each theme (light vs. dark). | Two completely separate raster-tile services (or two sets of pre-rendered PNG/JPEG tiles). |
+| **GeoJSON** | You could switch colors in the style, but the whole file is downloaded each time; it’s not practical for a full-world basemap. | One GeoJSON file (still heavy) – not suited for a basemap. |
+
+Because vector tiles contain **raw geometry + attribute data** (e.g. road class, land-use type, label text) but no visual styling, the client can apply any style it likes. A light theme and a dark theme are simply two different style documents that reference the **same** vector source.
+
+### How to implement the switch at runtime
+
+1. **Host a single vector tile source**  
+   ```json
+   // tile source (TileJSON, PMTiles, XYZ, etc.)
+   {
+     ""type"": ""vector"",
+     ""url"": ""https://example.com/tiles/{z}/{x}/{y}.pbf""
+   }
+   ```
+
+2. **Create two style JSONs** (or two style objects in code) that reference that source but differ in paint/layout values:
+   * `style-light.json` – light background, muted road colors, dark labels.
+   * `style-dark.json` – dark background, bright road colors, light labels.
+
+   Both styles contain the same `sources` block (the vector source above) and the same `source-layer` names.
+
+3. **Switching in the app**  
+   ```javascript
+   // assuming `map` is a MapLibre GL JS instance
+   const lightStyle = 'https://example.com/style-light.json';
+   const darkStyle  = 'https://example.com/style-dark.json';
+
+   function setTheme(theme) {
+     const styleUrl = theme === 'dark' ? darkStyle : lightStyle;
+     // `setStyle` replaces the whole style but keeps the same source URLs,
+     // so the browser re-uses the already-downloaded vector tiles (cached).
+     map.setStyle(styleUrl);
+   }
+
+   // Example UI
+   document.getElementById('themeToggle')
+           .addEventListener('change', e => setTheme(e.target.value));
+   ```
+
+   *If you prefer not to reload the whole style, you can keep a single style and just toggle the `paint`/`layout` properties of the relevant layers (e.g., change `background-color`, `line-color`, `text-color`). The vector source never changes.*
+
+4. **Caching benefits**  
+   * The vector tiles are fetched once per zoom/viewport and cached by the browser. Switching themes does **not** trigger a new tile download; only the style JSON (a few kilobytes) is swapped.
+   * This is why vector tiles are the optimal choice for “theme-able” basemaps.
+
+### Quick checklist
+
+- ✅ **Single tile endpoint** – one vector source URL (TileJSON, PMTiles, XYZ, etc.).
+- ✅ **Two style definitions** – light and dark, both referencing the same source.
+- ✅ **Runtime switch** – `map.setStyle()` or dynamic layer-property updates.
+- ❌ **Do not** host two raster tile sets unless you need pre-rendered imagery that cannot be restyled (e.g., satellite photos).
+
+### TL;DR
+
+> **Choose a `vector` source.** It lets you keep one tile set and swap between any number of visual themes (light, dark, high-contrast, etc.) simply by changing the style, without extra tile hosting or extra bandwidth.",PASS,1.00,,All assertions passed,
+implicit — Leaflet cannot render vector tiles natively,skills/maplibre-tile-sources/SKILL.md,"My app is built on Leaflet and I want to add a MapLibre-style vector tile basemap to it. Is that possible, and how?
+","**Short answer:** Yes. You can keep your Leaflet app and drop a *MapLibre GL* map (which can render vector-tile basemaps) into it by using the **`maplibre-gl-leaflet`** plugin. The plugin creates a Leaflet layer that internally runs a MapLibre GL JS map, so you get all the benefits of vector tiles (style-ability, crisp labels, feature query) while the rest of your UI stays in Leaflet.
+
+Below is a step-by-step guide, plus a few “gotchas” and alternatives.
+
+---
+
+## 1. What the plugin does
+
+| Leaflet side | MapLibre side | What you get |
+|--------------|---------------|--------------|
+| `L.map` (your existing map) | `maplibregl.Map` (created by the plugin) | A single Leaflet layer that draws a full MapLibre style (vector tiles, glyphs, sprites, terrain, etc.) |
+| Leaflet controls, markers, pop-ups, etc. | Vector-tile rendering, client-side styling, feature query (`map.queryRenderedFeatures`) | You can still add Leaflet markers, pop-ups, heatmaps, etc. on top of the vector basemap. |
+
+The plugin does **not** convert vector tiles to raster tiles; it simply embeds a GL canvas inside the Leaflet map container.
+
+---
+
+## 2. Install the required libraries
+
+```html
+<!-- Leaflet core (you probably already have this) -->
+<link rel=""stylesheet"" href=""https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"" />
+<script src=""https://unpkg.com/leaflet@1.9.4/dist/leaflet.js""></script>
+
+<!-- MapLibre GL JS (the GL renderer) -->
+<link rel=""stylesheet"" href=""https://unpkg.com/maplibre-gl@4.3.0/dist/maplibre-gl.css"" />
+<script src=""https://unpkg.com/maplibre-gl@4.3.0/dist/maplibre-gl.js""></script>
+
+<!-- The bridge plugin -->
+<script src=""https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.0.13/dist/leaflet-maplibre-gl.js""></script>
+```
+
+> **Version tip:** Use the latest stable versions of each library. The plugin is kept in sync with MapLibre GL JS v4.x; if you upgrade to a newer major version of MapLibre GL, check the plugin’s release notes for compatibility.
+
+---
+
+## 3. Create your Leaflet map as usual
+
+```javascript
+// 1️⃣ Leaflet map container
+const map = L.map('map', {
+  center: [40.7128, -74.0060], // New York City
+  zoom: 12,
+  // optional: disable the default Leaflet tile layer
+  // because we’ll add the GL layer next
+});
+```
+
+---
+
+## 4. Add the MapLibre GL layer
+
+You have two common ways to point the GL layer at a basemap:
+
+| Option | When to use |
+|--------|-------------|
+| **Style URL** (e.g. `https://api.maptiler.com/maps/streets/style.json?key=YOUR_KEY`) | You have a complete style JSON hosted somewhere (MapTiler, MapLibre Cloud, your own TileServer). |
+| **TileJSON + source-layer** | You only have a vector-tile endpoint (e.g. `https://mytileserver.com/tiles/{z}/{x}/{y}.pbf`) and want to use a minimal style you write yourself. |
+
+### 4.1 Using a full style URL (the simplest)
+
+```javascript
+// 2️⃣ MapLibre GL layer (leaflet-maplibre-gl)
+const glLayer = L.maplibreGL({
+  // any MapLibre style URL works – it can be a hosted style or a local file
+  style: 'https://api.maptiler.com/maps/streets/style.json?key=YOUR_MAPTILER_KEY',
+  // optional: pass MapLibre options (e.g., preserveDrawingBuffer for screenshots)
+  // maplibreOptions: { preserveDrawingBuffer: true }
+}).addTo(map);
+```
+
+*What happens under the hood*  
+- The plugin creates a `<canvas>` element that sits inside the Leaflet map pane `overlayPane`.  
+- MapLibre GL fetches the style, its vector-tile source(s), glyphs, sprites, etc.  
+- The canvas is automatically re-projected to Leaflet’s CRS (default EPSG:3857).  
+
+### 4.2 Using a minimal style you write yourself
+
+If you only have a raw vector-tile endpoint, you can give the plugin a tiny style object:
+
+```javascript
+const glLayer = L.maplibreGL({
+  style: {
+    version: 8,
+    sources: {
+      myTiles: {
+        type: 'vector',
+        // TileJSON pattern – {z}/{x}/{y} works for most servers
+        tiles: ['https://mytileserver.com/tiles/{z}/{x}/{y}.pbf'],
+        // optional: minzoom / maxzoom, attribution, etc.
+        minzoom: 0,
+        maxzoom: 14
+      }
+    },
+    layers: [
+      // background (optional)
+      { id: 'bg', type: 'background', paint: { 'background-color': '#f0f0f0' } },
+
+      // a simple line layer for roads (replace ""road"" with your source-layer name)
+      {
+        id: 'roads',
+        type: 'line',
+        source: 'myTiles',
+        'source-layer': 'road',   // <-- name inside the vector tiles
+        paint: {
+          'line-color': '#0066ff',
+          'line-width': 2
+        }
+      },
+
+      // optional: a label layer (requires glyphs)
+      {
+        id: 'road-labels',
+        type: 'symbol',
+        source: 'myTiles',
+        'source-layer': 'road',
+        layout: {
+          'text-field': ['get', 'name'],
+          'text-size': 12,
+          'text-font': ['Open Sans Regular', 'Arial Unicode MS Regular']
+        },
+        paint: {
+          'text-color': '#222'
+        }
+      }
+    ],
+    // you must supply glyphs and sprite URLs for any symbol layers
+    glyphs: 'https://fonts.openmaptiles.org/{fontstack}/{range}.pbf',
+    sprite: 'https://api.maptiler.com/maps/streets/sprite' // optional
+  }
+}).addTo(map);
+```
+
+> **Tip:** If you don’t need any symbols, you can omit `glyphs` and `sprite`. For a pure line/fill basemap you can keep the style tiny.
+
+---
+
+## 5. Keep Leaflet UI elements on top
+
+Leaflet draws its own layers (markers, pop-ups, heatmaps, etc.) in separate panes. By default the GL canvas lives in the `overlayPane`, which is *below* the `markerPane` and `popupPane`. That means your existing Leaflet markers will appear **on top** of the vector basemap automatically.
+
+If you want the GL layer to be *above* some Leaflet layers (e.g., you have a raster overlay you want to hide behind the basemap), you can move the GL layer to a different pane:
+
+```javascript
+// create a custom pane that sits below the marker pane
+map.createPane('glPane');
+map.getPane('glPane').style.zIndex = 400; // 400 is just above tilePane (200) but below markerPane (600)
+
+const glLayer = L.maplibreGL({
+  style: 'https://api.maptiler.com/maps/streets/style.json?key=YOUR_KEY',
+  pane: 'glPane'   // <-- tell the plugin which pane to use
+}).addTo(map);
+```
+
+---
+
+## 6. Attribution & CORS
+
+* **Attribution** – The style JSON usually contains an `attribution` field. The plugin copies it into Leaflet’s built-in attribution control, so you don’t have to add it manually. Verify that the attribution appears correctly; if not, you can add it yourself:
+
+```javascript
+map.attributionControl.addAttribution('© OpenMapTiles © OpenStreetMap contributors');
+```
+
+* **CORS** – Vector-tile endpoints must allow cross-origin requests (CORS headers). If you host your own tiles, configure the server (`Access-Control-Allow-Origin: *` or the specific origin). Most public providers (MapTiler, OpenMapTiles, Planet) already do this.
+
+---
+
+## 7. Interacting with the vector data
+
+Because the GL map lives inside Leaflet, you can still query vector features:
+
+```javascript
+// Example: show a popup with the name of a road on click
+map.on('click', function (e) {
+  // Convert Leaflet latlng to screen pixel coordinates for MapLibre
+  const point = map.latLngToContainerPoint(e.latlng);
+  const features = glLayer.getMap().queryRenderedFeatures([
+    [point.x - 2, point.y - 2],
+    [point.x + 2, point.y + 2]
+  ], { layers: ['roads'] }); // limit to the layer(s) you care about
+
+  if (features.length) {
+    const props = features[0].properties;
+    L.popup()
+      .setLatLng(e.latlng)
+      .setContent(`<strong>${props.name || 'Unnamed road'}</strong>`)
+      .openOn(map);
+  }
+});
+```
+
+* `glLayer.getMap()` returns the underlying `maplibregl.Map` instance, giving you full access to the MapLibre API (e.g., `addLayer`, `setPaintProperty`, `fitBounds`, etc.) while still being inside a Leaflet app.
+
+---
+
+## 8. Alternatives & when to consider a full migration
+
+| Situation | Recommended approach |
+|-----------|----------------------|
+| **You only need a raster basemap** (satellite, WMS) | Keep using Leaflet’s native `L.tileLayer` – no need for GL. |
+| **You want full MapLibre styling control for many layers** (e.g., dynamic theming, 3-D terrain) | Migrate the whole app to MapLibre GL JS. The migration guide (link below) walks you through replacing `L.map` with `maplibregl.Map` and porting Leaflet controls. |
+| **You need offline, single-file delivery** | Use the `pmtiles` format and the `maplibre-gl-pmtiles` plugin; you can still embed it via `maplibre-gl-leaflet`. |
+| **Your vector tiles are served as a custom protocol (e.g., `pmtiles://`)** | Load the protocol with the appropriate plugin (e.g., `maplibre-gl-pmtiles`) *before* creating the GL layer. |
+
+---
+
+## 9. Minimal working example (HTML)
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>Leaflet + MapLibre GL vector basemap</title>
+  <style>
+    #map { position: absolute; top:0; bottom:0; left:0; right:0; }
+  </style>
+
+  <!-- Leaflet -->
+  <link rel=""stylesheet"" href=""https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"" />
+  <script src=""https://unpkg.com/leaflet@1.9.4/dist/leaflet.js""></script>
+
+  <!-- MapLibre GL -->
+  <link rel=""stylesheet"" href=""https://unpkg.com/maplibre-gl@4.3.0/dist/maplibre-gl.css"" />
+  <script src=""https://unpkg.com/maplibre-gl@4.3.0/dist/maplibre-gl.js""></script>
+
+  <!-- Bridge plugin -->
+  <script src=""https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.0.13/dist/leaflet-maplibre-gl.js""></script>
+</head>
+
+<body>
+<div id=""map""></div>
+
+<script>
+  // 1️⃣ Leaflet map
+  const map = L.map('map', {
+    center: [40.7128, -74.0060],
+    zoom: 12
+  });
+
+  // 2️⃣ Add MapLibre GL vector basemap
+  const glLayer = L.maplibreGL({
+    style: 'https://api.maptiler.com/maps/streets/style.json?key=YOUR_MAPTILER_KEY'
+  }).addTo(map);
+
+  // 3️⃣ Add a Leaflet marker on top (just to prove layering)
+  L.marker([40.7128, -74.0060])
+    .addTo(map)
+    .bindPopup('Leaflet marker on top of a vector basemap')
+    .openPopup();
+</script>
+</body>
+</html>
+```
+
+Replace `YOUR_MAPTILER_KEY` with a free key from [MapTiler Cloud](https://cloud.maptiler.com/) or point the `style` URL at any other MapLibre-compatible style (OpenMapTiles, your own TileServer, etc.).
+
+---
+
+## 10. Common pitfalls & how to avoid them
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| **Basemap tiles appear gray / missing** | CORS blocked or wrong tile URL pattern (`{z}/{x}/{y}` vs `{z}/{x}/{-y}`) | Verify the tile endpoint works in the browser (open a sample tile URL). Add `Access-Control-Allow-Origin` header on the server. |
+| **Labels are missing** | No `glyphs` URL in the style, or the font stack isn’t available | Provide a `glyphs` URL (e.g., `https://fonts.openmaptiles.org/{fontstack}/{range}.pbf`). |
+| **Map is blurry on high-DPI screens** | Using a raster style instead of a vector style, or the GL canvas is not set to `pixelRatio` | Ensure you are using a *vector* style. MapLibre GL automatically respects `devicePixelRatio`. |
+| **Leaflet markers disappear after zoom** | GL canvas is covering the marker pane (pane order changed) | Move the GL layer to a lower pane (`pane: 'glPane'`) or raise the marker pane (`map.getPane('markerPane').style.zIndex = 650`). |
+| **`queryRenderedFeatures` returns nothing** | Wrong `source-layer` name or you’re querying before the style is fully loaded | Wait for the GL map’s `load` event: `glLayer.getMap().on('load', () => { /* now you can query */ });` |
+
+---
+
+## 11. Further reading
+
+* **MapLibre GL Leaflet plugin docs** – https://github.com/maplibre/maplibre-gl-leaflet  
+* **Leaflet migration guide** – https://maplibre.org/maplibre-gl-js/docs/guides/leaflet-migration-guide/  
+* **Choosing a source type** – see the *MapLibre Tile Sources* skill you just invoked for the full decision matrix (GeoJSON vs. vector tiles, thresholds, etc.).  
+* **Vector-tile providers** – MapTiler Cloud, OpenMapTiles, Planet, self-hosted TileServer-GL, PMTiles, etc.  
+
+---
+
+### TL;DR checklist
+
+1. Add `leaflet`, `maplibre-gl`, and `@maplibre/maplibre-gl-leaflet` scripts.  
+2. Create your normal Leaflet map (`L.map`).  
+3. Add a `L.maplibreGL({ style: <style-url> })` layer (or a minimal style object).  
+4. Verify attribution, CORS, and pane order.  
+5. Use `glLayer.getMap()` if you need to query or style the vector tiles further.  
+
+That’s all you need to blend a modern vector-tile basemap into an existing Leaflet application! Happy mapping.",PASS,1.00,,All assertions passed,
+"implicit — Leaflet app that wants vector tiles directly, migrate rather than bridge",skills/maplibre-tile-sources/SKILL.md,"We have a Leaflet app with a few tile layers and some L.geoJSON overlays, and we now want to serve our own vector tiles and style them in the browser. We'd rather not keep Leaflet around just to host a second map. What's the recommended path, and where should we look for how the Leaflet code maps over?
+","## TL;DR  
+1. **Drop Leaflet** – create a plain MapLibre GL JS map (`new maplibre.Map(...)`).  
+2. **Serve your data as vector tiles** (e.g. PMTiles, XYZ, or TileJSON).  
+3. **Write a MapLibre style** (or start from a hosted basemap style and add your own vector source).  
+4. **Port the Leaflet code** – each Leaflet API you used has a direct MapLibre equivalent (see the “Leaflet-to-MapLibre mapping table” below).  
+5. **Add the usual UI glue** (controls, pop-ups, click/hover handling) with MapLibre’s API.  
+
+All the pieces are covered in the official docs and the related skills:
+
+| Skill | What you’ll use |
+|------|-----------------|
+| **maplibre-source-wiring** | Adding vector / geojson sources, `source-layer` names, CORS, debugging blank maps |
+| **maplibre-pmtiles-patterns** | Server-less PMTiles hosting (if you want a single-file tile archive) |
+| **maplibre-fonts-glyphs** | Providing `glyphs` URLs for text rendering |
+| **maplibre-sprites-icons** | Supplying a `sprite` sheet for point-symbol icons |
+| **maplibre-leaflet-migration-guide** | Quick checklist of Leaflet-specific quirks (e.g. CRS handling) |
+
+Below is a step-by-step walk-through, followed by a concise “Leaflet → MapLibre” mapping table.
+
+---
+
+## 1. Choose the source type – vector tiles
+
+Your current Leaflet app already uses raster tile layers (`L.tileLayer`) and `L.geoJSON` overlays.  
+Because you want **client-side styling** and **feature-level interaction** (click, hover, filtering) you should move the GeoJSON data to **vector tiles**.  
+
+| When to stay with GeoJSON | When to switch to vector tiles |
+|---------------------------|--------------------------------|
+| < 5 000 features, < 2 MB file | > 5 000 features **or** you need zoom-dependent detail |
+| Data changes on every page load | Data is relatively static (or you can rebuild tiles on change) |
+| You’re happy with a single download | You want bandwidth-efficient, progressive loading |
+
+If you’re already in the “switch” zone, generate tiles with one of the standard tools:
+
+* **tippecanoe** – fast, works on any GeoJSON file.  
+* **Planetiler** – OSM-centric, good for large regional / planetary extracts.  
+* **PMTiles** – bundle the tiles into a single `.pmtiles` file that can be served via a static file server (or even from a CDN).
+
+> **Tip:** For a quick prototype you can use tippecanoe to create an XYZ tile set and serve it with a simple static-file server (`tileserver-gl`, `tileserver-php`, or even `nginx`). The style JSON can point to that URL directly.
+
+---
+
+## 2. Build a MapLibre style (or extend an existing one)
+
+A MapLibre style is just a JSON document that lists **sources** and **layers**.  
+The easiest path is to start from a public basemap style (e.g. OpenStreetMap, MapTiler, OpenFreeMap) and then add your own vector source.
+
+```json
+{
+  ""version"": 8,
+  ""sources"": {
+    ""basemap"": {
+      ""type"": ""vector"",
+      ""url"": ""https://api.maptiler.com/maps/streets/style.json?key=YOUR_KEY""
+    },
+    ""my-data"": {
+      ""type"": ""vector"",
+      ""url"": ""https://my.tileserver.com/tiles/{z}/{x}/{y}.pbf""
+      // or ""type"":""geojson"",""data"":""data.geojson"" if you stay with GeoJSON
+    }
+  },
+  ""layers"": [
+    // 1️⃣ copy the basemap layers you want (or just use the whole style)
+    // 2️⃣ insert your own layers *before* the first symbol layer so labels stay on top
+    {
+      ""id"": ""my-polygons"",
+      ""type"": ""fill"",
+      ""source"": ""my-data"",
+      ""source-layer"": ""my_layer_name"",   // name you gave tippecanoe/Planetiler
+      ""paint"": {
+        ""fill-color"": ""#ff8800"",
+        ""fill-opacity"": 0.4
+      }
+    },
+    {
+      ""id"": ""my-lines"",
+      ""type"": ""line"",
+      ""source"": ""my-data"",
+      ""source-layer"": ""my_layer_name"",
+      ""paint"": {
+        ""line-color"": ""#ff0000"",
+        ""line-width"": 2
+      }
+    }
+  ],
+  ""glyphs"": ""https://my.cdn.com/fonts/{fontstack}/{range}.pbf"",
+  ""sprite"": ""https://my.cdn.com/sprites/sprite""
+}
+```
+
+*If you need a completely offline bundle* you can replace the basemap source with a **PMTiles** source (see the `maplibre-pmtiles-patterns` skill) and embed the `glyphs`/`sprite` files locally.
+
+---
+
+## 3. Replace the Leaflet map with a MapLibre map
+
+```html
+<div id=""map"" style=""width:100%;height:100vh;""></div>
+<script src=""https://unpkg.com/maplibre-gl@4.0.0/dist/maplibre-gl.js""></script>
+<link href=""https://unpkg.com/maplibre-gl@4.0.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+<script>
+  const map = new maplibre.Map({
+    container: 'map',
+    style: '/path/to/your-style.json',   // the JSON from step 2
+    center: [lon, lat],
+    zoom: 12,
+    hash: true
+  });
+
+  // Optional: add navigation controls (zoom, compass)
+  map.addControl(new maplibre.NavigationControl());
+
+  // Optional: add a scale bar
+  map.addControl(new maplibre.ScaleControl({ maxWidth: 200, unit: 'metric' }));
+</script>
+```
+
+That’s it – the map now pulls vector tiles, renders them with the style you defined, and you have a **single** MapLibre instance instead of a Leaflet map plus a separate tile layer.
+
+---
+
+## 4. Port the Leaflet interaction code
+
+Below is a **leaflet-to-maplibre mapping table** that shows the one-to-one replacements for the most common Leaflet APIs you probably used.
+
+| Leaflet API | MapLibre equivalent | Typical usage pattern |
+|-------------|---------------------|-----------------------|
+| `L.map('id', {center, zoom, layers})` | `new maplibre.Map({container, center, zoom, style})` | All map creation options are passed to the constructor. |
+| `L.tileLayer(urlTemplate, options)` | `map.addSource('my-tiles', {type:'raster', tiles:[urlTemplate], tileSize:256, ...})` + a raster layer (`type:'raster'`) | Raster tiles are just another source + layer. |
+| `L.geoJSON(geojson, {style, onEachFeature})` | `map.addSource('my-geojson', {type:'geojson', data:geojson})` + one or more layers (`type:'fill'|'line'|'circle'`) | Styling is done in the layer definition; interactivity via `map.on('click','my-geojson', ...)`. |
+| `layer.addTo(map)` | `map.addLayer({id:'my-layer', source:'my-geojson', type:'fill', paint:{...}})` | Layers are added after the source exists. |
+| `L.control.zoom()` | `new maplibre.NavigationControl()` | Add with `map.addControl()`. |
+| `L.control.scale()` | `new maplibre.ScaleControl()` | Same pattern. |
+| `L.popup().setLatLng(...).setContent(...).openOn(map)` | `new maplibre.Popup().setLngLat(...).setHTML(...).addTo(map)` | Popup API is almost identical. |
+| `map.on('click', fn)` | `map.on('click', fn)` (same) | For feature-specific clicks use `map.on('click','source-id', fn)`. |
+| `map.on('mousemove', fn)` | `map.on('mousemove', fn)` (same) | Use `queryRenderedFeatures` inside the handler to get feature data. |
+| `map.fitBounds(bounds)` | `map.fitBounds([[southWestLng, southWestLat], [northEastLng, northEastLat]])` | Same method name, just different argument shape. |
+| `L.latLng(lat, lng)` | `[lng, lat]` (plain array) or `maplibre.LngLat` | Most MapLibre APIs accept plain `[lng, lat]`. |
+| `L.CRS.EPSG3857` (default) | Same – MapLibre always uses Web Mercator (EPSG:3857) | No need to set a CRS. |
+| `L.Control.Layers` (layer switcher) | No built-in UI – you build your own (e.g. a simple `<select>` that calls `map.setStyle(...)` or toggles source visibility with `map.setLayoutProperty('layer-id','visibility','none'|'visible')`). | Many examples in the MapLibre docs. |
+| `L.Path` hover/tooltip | `map.on('mouseenter','layer-id', e=> { map.getCanvas().style.cursor='pointer'; /* show tooltip */ })` | Use `mouseenter`/`mouseleave` events on a layer. |
+
+### Example: Click-to-show a feature’s properties
+
+```js
+map.on('click', 'my-polygons', (e) => {
+  const props = e.features[0].properties;
+  new maplibre.Popup()
+    .setLngLat(e.lngLat)
+    .setHTML(`<strong>${props.name}</strong><br/>${props.description}`)
+    .addTo(map);
+});
+```
+
+That replaces the Leaflet `onEachFeature` pattern you may have used.
+
+---
+
+## 5. UI & Controls you might miss from Leaflet
+
+| Leaflet feature | MapLibre approach |
+|-----------------|-------------------|
+| **Layer switcher** | Build a simple HTML `<input type=""checkbox"">` list; toggle visibility with `map.setLayoutProperty(layerId, 'visibility', visible ? 'visible' : 'none')`. |
+| **Mini-map** | Use the `maplibre-gl-minimap` plugin (or embed a second MapLibre instance). |
+| **Geocoder** | Use `@maplibre/maplibre-gl-geocoder` or any third-party geocoder that works with MapLibre. |
+| **Draw / edit** | Use `mapbox-gl-draw` (works unchanged with MapLibre) for polygons, lines, points. |
+| **Heatmap** | Add a `heatmap` layer type that consumes a vector source (no extra plugin needed). |
+
+All of these are pure JavaScript UI; you no longer need Leaflet’s built-in controls.
+
+---
+
+## 6. Where to find the “Leaflet-to-MapLibre” mapping in the docs
+
+* **MapLibre GL JS API reference** – every method you need (`addSource`, `addLayer`, `on`, `setLayoutProperty`, `Popup`, etc.) is documented at <https://maplibre.org/maplibre-gl-js/docs/api/>.  
+* **Leaflet migration guide** – the official guide walks through the same mapping table, plus notes on CRS, DPI, and event handling: <https://maplibre.org/maplibre-gl-js/docs/guides/leaflet-migration-guide/>.  
+* **maplibre-source-wiring** skill – concrete examples of adding vector sources, handling CORS, and debugging blank maps.  
+* **maplibre-pmtiles-patterns** – if you decide to bundle your tiles in a single `.pmtiles` file (great for offline demos).  
+
+---
+
+## 7. Quick “starter” checklist
+
+1. **Generate vector tiles** (tippecanoe → `tiles/{z}/{x}/{y}.pbf` or PMTiles).  
+2. **Host the tiles** (static file server, Cloudflare Workers, or a PMTiles endpoint).  
+3. **Create a style JSON** – start from a public basemap style, add a source entry for your tiles, and insert layers.  
+4. **Swap the Leaflet init** for a MapLibre init (`new maplibre.Map`).  
+5. **Port each Leaflet layer** to a MapLibre source + layer pair (see table).  
+6. **Replace Leaflet UI** (controls, pop-ups, event listeners) with the MapLibre equivalents.  
+7. **Test on desktop & mobile** – watch for the “Lag zone” thresholds; if you still see > 3 s parse delays, consider simplifying geometries or moving more data into tiles.  
+
+---
+
+## 8. TL;DR code sketch (full conversion)
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>From Leaflet → MapLibre</title>
+  <link href=""https://unpkg.com/maplibre-gl@4.0.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <style>#map {position:absolute;top:0;bottom:0;width:100%;}</style>
+</head>
+<body>
+<div id=""map""></div>
+
+<script src=""https://unpkg.com/maplibre-gl@4.0.0/dist/maplibre-gl.js""></script>
+<script>
+  const map = new maplibre.Map({
+    container: 'map',
+    style: '/styles/my-style.json',   // basemap + my-data source
+    center: [-122.44, 37.76],
+    zoom: 12
+  });
+
+  // Navigation + scale controls (Leaflet equivalents)
+  map.addControl(new maplibre.NavigationControl());
+  map.addControl(new maplibre.ScaleControl({maxWidth:150, unit:'metric'}));
+
+  // Click-to-show feature properties (replaces L.geoJSON onEachFeature)
+  map.on('click', 'my-polygons', (e) => {
+    const props = e.features[0].properties;
+    new maplibre.Popup()
+      .setLngLat(e.lngLat)
+      .setHTML(`<strong>${props.name}</strong><br/>${props.description}`)
+      .addTo(map);
+  });
+
+  // Simple layer toggle UI (replaces L.control.layers)
+  const toggle = document.createElement('input');
+  toggle.type = 'checkbox';
+  toggle.checked = true;
+  toggle.onchange = () => {
+    const visibility = toggle.checked ? 'visible' : 'none';
+    map.setLayoutProperty('my-polygons', 'visibility', visibility);
+  };
+  document.body.appendChild(toggle);
+</script>
+</body>
+</html>
+```
+
+Replace `/styles/my-style.json` with the style you built in step 2, and you have a **single MapLibre map** that does everything your old Leaflet app did—plus the ability to style vector tiles on the fly.
+
+---
+
+### Bottom line
+
+* **Do not keep Leaflet** unless you need its specific raster-only plugins.  
+* **Serve your data as vector tiles** (or keep a tiny GeoJSON overlay if it stays under the “sweet spot”).  
+* **Write or extend a MapLibre style** and load it with `new maplibre.Map`.  
+* **Map each Leaflet call** to its MapLibre counterpart using the table above; the migration guide and the `maplibre-source-wiring` skill give you concrete examples.
+
+You’ll end up with a lean, modern MapLibre GL JS map that can style vector tiles in the browser, query features, and still use any UI you like—without a second Leaflet instance in the page. Happy mapping!",PASS,1.00,,All assertions passed,
