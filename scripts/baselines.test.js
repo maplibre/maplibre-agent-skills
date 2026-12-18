@@ -217,7 +217,10 @@ describe('candidatesIssue', () => {
       )
     );
     assert.ok(!issue.body.includes('maplibre-b'));
-    assert.ok(issue.body.includes(runUrl));
+    assert.equal(
+      issue.body.split('\n').find((line) => line.startsWith('[Workflow run]')),
+      `[Workflow run](${runUrl}). The baseline CSVs are \`evals/results/baseline-2026-12-03-<skill>.csv\`.`
+    );
   });
 
   it('is null when no config has a candidate', () => {
