@@ -1,0 +1,4234 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green disappears in the forest / brown disappears on the field” into **icons that stay readable on any satellite or aerial image**.  
+All of the recommendations come from the *MapLibre-Cartography* skill – they work for MapLibre GL JS 1.x – 2.x and are safe for the WebGL canvas.
+
+---
+
+## 1. Why the camouflage happens
+
+| What you see | Why it fails on imagery |
+|--------------|------------------------|
+| **Flat-filled PNG / SVG** (green, brown, etc.) | The icon’s hue is the same hue that the photo already contains. The photo supplies the *chromatic* information, so a green leaf-icon over a green canopy or a brown marker over bare soil has **zero contrast**. |
+| **No edge treatment** | Without a halo, outline or shadow the eye cannot separate the symbol from the busy background. |
+| **No “figure-ground” cue** | A 2-D flat shape looks like a sticker that floats above the photo, which the brain discards as “not part of the map”. |
+
+The fix is to **add a contrast cue that works on the dimension the photo is weakest on – chroma** – and to **anchor the symbol with a subtle shadow**. In MapLibre this is done with **SDF sprites + `icon-halo`** (or a baked-in halo for raster icons) and a **contact-shadow** that mimics the hillshade direction of the basemap.
+
+---
+
+## 2. Convert your icons to **SDF** (Signed-Distance-Field) sprites
+
+Only SDF sprites can receive a dynamic halo and a halo-width/-color that MapLibre draws at render time.
+
+### 2.1. Create an SDF SVG
+
+1. **Draw the shape** (e.g. a pin, a circle, a custom marker) **in a single solid colour** – usually white (`#ffffff`).  
+2. **Add a transparent padding** around the shape (≈ 10 % of the icon size) so the halo has room to expand.  
+3. **Export the SVG** with a viewBox that matches the padded size (e.g. `viewBox=""0 0 64 64""` for a 64 px icon).  
+4. **Optional – add a baked-in drop-shadow** (see § 3.2) if you want a non-SDF fallback for older browsers.
+
+### 2.2. Turn the SVG into a sprite sheet
+
+```bash
+# Using mapbox-gl-native's sprite tool (or any sprite generator that supports SDF)
+sprite-tool \
+  --input ./icons/*.svg \
+  --output ./sprite \
+  --sdf   # tells the tool to mark each image as SDF in the JSON
+```
+
+The result is two files:
+
+* `sprite.png` – the raster atlas (transparent background)  
+* `sprite.json` – the mapping of icon names to coordinates + `""sdf"": true`
+
+### 2.3. Load the sprite at runtime (if you don’t pre-host a sprite)
+
+```js
+// If you already have a sprite URL you can skip this
+map.addImage('park-pin', await fetchSvgAsImage('park-pin.svg'), { sdf: true });
+map.addImage('trail-pin', await fetchSvgAsImage('trail-pin.svg'), { sdf: true });
+```
+
+> **Tip:** `fetchSvgAsImage` is a tiny helper that fetches the SVG, creates an `Image` element, waits for `onload`, then resolves. The rasterization happens once, so the halo is cheap.
+
+---
+
+## 3. Give the icon a **halo** (the most powerful contrast cue)
+
+| Property | Typical value for imagery | Why |
+|----------|---------------------------|-----|
+| `icon-halo-color` | `rgba(0,0,0,0.75)` (dark semi-transparent) | Dark halo works on bright soil, rooftops, snow, water, etc. |
+| `icon-halo-width` | `1.2–1.8` (pixels) | Thin enough to look like an outline, thick enough to separate from busy textures. |
+| `icon-halo-blur` | `0.5` (optional) | Softens the edge, reduces “sticker” feel. |
+| `icon-allow-overlap` | `true` (for dense POI layers) | Prevents the halo from being clipped by other symbols. |
+
+### 3.1. Example layer definition
+
+```json
+{
+  ""id"": ""poi-icons"",
+  ""type"": ""symbol"",
+  ""source"": ""my-poi"",
+  ""layout"": {
+    ""icon-image"": [""case"",
+      [""=="", [""get"", ""type""], ""park""], ""park-pin"",
+      [""=="", [""get"", ""type""], ""trail""], ""trail-pin"",
+      ""default-pin""
+    ],
+    ""icon-size"": [""interpolate"", [""linear""], [""zoom""], 10, 0.6, 15, 1.0],
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": false
+  },
+  ""paint"": {
+    ""icon-color"": ""#ffffff"",               // base colour of the SDF shape
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 1.4,
+    ""icon-halo-blur"": 0.4
+  }
+}
+```
+
+> **Result:** The white shape (or any colour you set with `icon-color`) is surrounded by a dark, semi-transparent outline that **always contrasts** with the underlying photo, no matter how green or brown the ground is.
+
+---
+
+## 4. Add a **contact-shadow** (anchors the symbol to the ground)
+
+A halo alone separates the icon, but a **tiny ground-shadow** tells the brain “this thing sits on the terrain”. Use a **blurred ellipse** placed just below the icon’s baseline.
+
+### 4.1. Two-layer approach (recommended)
+
+1. **Shadow layer** – a plain `circle` or `symbol` that draws a dark, blurred ellipse.  
+2. **Icon layer** – the SDF icon drawn on top.
+
+```json
+/* 1️⃣ Shadow layer */
+{
+  ""id"": ""poi-shadow"",
+  ""type"": ""circle"",
+  ""source"": ""my-poi"",
+  ""filter"": [""=="", [""get"", ""type""], ""park""],   // same filter as the icon layer
+  ""layout"": {
+    ""circle-radius"": [""interpolate"", [""linear""], [""zoom""], 10, 6, 15, 10],
+    ""circle-pitch-alignment"": ""map""
+  },
+  ""paint"": {
+    ""circle-color"": ""rgba(0,0,0,0.35)"",
+    ""circle-blur"": 0.8,
+    ""circle-translate"": [0, 4]   // shift down a few pixels to sit under the icon
+  }
+}
+
+/* 2️⃣ Icon layer (same as § 3) */
+{
+  ""id"": ""poi-icons"",
+  ""type"": ""symbol"",
+  ""source"": ""my-poi"",
+  ""layout"": { … },
+  ""paint"": { … }
+}
+```
+
+### 4.2. Single-layer baked-in shadow (if you cannot add a second layer)
+
+Add a **radial gradient** to the SVG itself (lighter in the centre, dark at the edge) and **extend the viewBox** so the gradient’s outer ring is visible. Then treat the whole thing as an SDF icon and keep the halo as above. The gradient will act like a soft shadow.
+
+---
+
+## 5. Choose a **saturated “anchor” colour** for the icon itself
+
+Even with a halo, the icon’s fill colour matters:
+
+| Background type | Best anchor colour |
+|-----------------|--------------------|
+| General imagery (mixed) | **Bright amber / terracotta** (`#e67300`) or **vivid teal** (`#00b3b3`). These hues are *high chroma* and rarely dominate natural photos. |
+| Water-heavy scenes | **Cyan / teal** works well because water is often dark-blue, not bright-cyan. |
+| Urban / built-up | **Orange-red** (`#ff6600`) stands out against concrete greys. |
+| Forest-dense | **Magenta / pink** (`#ff66cc`) is rarely present in vegetation. |
+
+You can keep the colour static (`icon-color`) or drive it from a feature property (`[""get"",""color""]`). The halo will still guarantee contrast, but a saturated fill gives the icon a **visual weight** that helps it be seen at a glance.
+
+---
+
+## 6. Keep the **icon size** appropriate for zoom
+
+Small icons (< 10 px) lose the halo’s effect because the halo becomes a large proportion of the symbol. Use a minimum size of **12 px** at the lowest zoom where the POI appears, then scale up:
+
+```json
+""icon-size"": [
+  ""interpolate"",
+  [""linear""],
+  [""zoom""],
+  10, 0.6,   // 12 px (0.6 × 20 px default sprite)
+  14, 1.2    // 24 px
+]
+```
+
+If you need to show *many* points at low zoom, consider **clustering** and only render the cluster count (text) until the user zooms in.
+
+---
+
+## 7. **Layer ordering** – make sure the halo isn’t hidden
+
+The halo is drawn **as part of the same symbol layer**, but if you have a separate shadow layer, it must be **below** the icon layer and **above** the raster imagery:
+
+```
+background
+raster-imagery (satellite)
+hillshade (optional)
+... other vector fills/lines …
+poi-shadow          ← below icons
+poi-icons           ← above shadow, below any basemap labels
+basemap-labels
+```
+
+If you inject your POI source at runtime, insert the two layers **right before the first `symbol` layer** of the basemap:
+
+```js
+const firstSymbolId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+map.addLayer(shadowLayer, firstSymbolId);
+map.addLayer(iconLayer,   firstSymbolId);   // will be drawn on top of the shadow
+```
+
+---
+
+## 8. Accessibility check (WCAG)
+
+The **combined colour of text/icon + halo** must meet a 4.5:1 contrast ratio against *any* background. The dark halo (`rgba(0,0,0,0.75)`) against a white icon (`#ffffff`) yields ~ 13:1, which is well above the threshold. If you ever switch to a **light halo** (e.g. for a dark-theme basemap), run the same check with the halo colour.
+
+You can test quickly with the WebAIM Contrast Checker:
+
+*Foreground*: `#ffffff` (icon) + `rgba(0,0,0,0.75)` halo  
+*Background*: any pixel from the satellite image (the tool lets you paste a hex value; the halo’s opacity is taken into account automatically).
+
+---
+
+## 9. Quick “cheat-sheet” – copy-paste ready
+
+```js
+// 1️⃣ Load SDF icons (once)
+async function loadSdfIcon(name, url) {
+  const img = await fetch(url).then(r => r.blob()).then(URL.createObjectURL)
+                     .then(src => new Promise(res => {
+                       const i = new Image();
+                       i.onload = () => res(i);
+                       i.src = src;
+                     }));
+  map.addImage(name, img, { sdf: true });
+}
+await Promise.all([
+  loadSdfIcon('park-pin',  '/sprites/park-pin.svg'),
+  loadSdfIcon('trail-pin', '/sprites/trail-pin.svg')
+]);
+
+// 2️⃣ Add shadow layer (optional but recommended)
+map.addLayer({
+  id: 'poi-shadow',
+  type: 'circle',
+  source: 'my-poi',
+  layout: { 'circle-pitch-alignment': 'map' },
+  paint: {
+    'circle-color': 'rgba(0,0,0,0.35)',
+    'circle-blur': 0.8,
+    'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 6, 15, 10],
+    'circle-translate': [0, 4]
+  }
+}, firstSymbolId);   // insert before basemap labels
+
+// 3️⃣ Add the icon layer
+map.addLayer({
+  id: 'poi-icons',
+  type: 'symbol',
+  source: 'my-poi',
+  layout: {
+    'icon-image': ['case',
+      ['==', ['get','type'], 'park'],  'park-pin',
+      ['==', ['get','type'], 'trail'], 'trail-pin',
+      'default-pin'
+    ],
+    'icon-size': ['interpolate', ['linear'], ['zoom'], 10, 0.6, 14, 1.2],
+    'icon-allow-overlap': true
+  },
+  paint: {
+    'icon-color': '#e67300',                     // bright amber anchor
+    'icon-halo-color': 'rgba(0,0,0,0.75)',       // dark semi-transparent halo
+    'icon-halo-width': 1.4,
+    'icon-halo-blur': 0.4
+  }
+}, firstSymbolId);
+```
+
+---
+
+## 10. Recap – the “four pillars” of a readable icon on imagery
+
+| Pillar | How to implement in MapLibre |
+|--------|------------------------------|
+| **Contrast halo** | `icon-halo-color` = dark semi-transparent, `icon-halo-width` ≈ 1.4 px |
+| **Saturated anchor colour** | Choose a high-chroma hue (amber, teal, magenta) via `icon-color` |
+| **Ground anchor (shadow)** | Separate `circle` layer with a blurred ellipse, or bake a radial gradient into the SVG |
+| **Proper layer order & size** | Shadow → icon → basemap labels; minimum `icon-size` ≈ 12 px, scale with zoom |
+
+Apply these four steps and your green/brown markers will **no longer disappear** – they’ll stay crisp, anchored, and legible over any satellite or aerial background. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green disappears in the forest / brown disappears on the field” into “the icon is always readable on any satellite or aerial image”.  
+All of the tricks live inside the **MapLibre style** – you do not need a separate “mask” layer because MapLibre draws the map in a single WebGL pass.
+
+---
+
+## 1. The core idea – give every icon its own **figure-ground edge**
+
+| What you see in the photo | What you *add* to the icon |
+|---------------------------|----------------------------|
+| **Hue clash** – green over green, brown over brown | **A contrasting halo (or outline) that is independent of the background hue** |
+| **Low chroma** – most aerial imagery is desaturated, so a saturated fill alone does not guarantee separation | **A thin, semi-transparent dark (or light) halo + a subtle contact-shadow** |
+| **Flat raster PNG** – halo can’t be painted at run-time | **Use an SDF sprite (or bake the halo into the PNG)** |
+
+When the halo is dark (`rgba(0,0,0,0.75)`) and the icon fill is bright (white, amber, terracotta, etc.) the icon will read on bright fields, dark forests, water, rooftops, and even snow.
+
+---
+
+## 2. Build an **SDF sprite** (the easiest way to get a halo that you can style)
+
+1. **Create the SVG**  
+   * Keep the *viewBox* a little larger than the actual shape (e.g. `viewBox=""-10 -10 120 120""`). The extra 10 px on each side gives room for the halo and shadow so they are not clipped.  
+   * Draw the *core shape* (your green or brown marker) **without any fill colour** – just the path.  
+   * Add a **transparent background** (`fill=""none""`).  
+   * If you want a built-in contact-shadow, add a blurred ellipse underneath the shape (`<ellipse … filter=""url(#shadow)"" />`).  
+
+2. **Add an SDF filter** – this tells MapLibre that the image is a signed-distance-field and can be tinted/haloed at render time:
+
+   ```svg
+   <filter id=""sdf"" color-interpolation-filters=""sRGB"">
+     <feComponentTransfer>
+       <feFuncA type=""table"" tableValues=""0 1""/>
+     </feComponentTransfer>
+   </filter>
+
+   <g filter=""url(#sdf)"">
+     <!-- your path here -->
+   </g>
+   ```
+
+   (Most SVG-to-PNG converters already produce an SDF when you set `sdf: true` in `addImage`; the filter above is only needed if you pre-render the PNG yourself.)
+
+3. **Export to PNG** (or keep as SVG and let the browser rasterise).  
+   *If you export to PNG, make sure the PNG is **premultiplied** (the default for most browsers) and keep the alpha channel intact.*
+
+4. **Load it as an SDF image**:
+
+   ```js
+   // fetch the PNG (or SVG) as a Blob, then create an ImageBitmap
+   const response = await fetch('icons/marker-park.png');
+   const blob = await response.blob();
+   const bitmap = await createImageBitmap(blob);
+
+   map.addImage('park-marker', bitmap, { sdf: true, pixelRatio: 2 });
+   ```
+
+   *`pixelRatio` is optional but helps on Hi-DPI screens.*
+
+---
+
+## 3. Paint the icon with **halo + optional tint**
+
+```json
+{
+  ""id"": ""park-points"",
+  ""type"": ""symbol"",
+  ""source"": ""my-geojson"",
+  ""layout"": {
+    ""icon-image"": ""park-marker"",
+    ""icon-size"": [""interpolate"", [""linear""], [""zoom""], 10, 0.6, 14, 1.0],
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": false
+  },
+  ""paint"": {
+    // 1️⃣ Core colour – pick a saturated hue that is *different* from the dominant earth tones.
+    //    For a “green” POI you can use a bright mint or teal instead of the natural foliage green.
+    ""icon-color"": ""#ffeb3b"",               // bright amber (or #ff7043 for terracotta, etc.)
+
+    // 2️⃣ Dark semi-transparent halo – works on any background.
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 1.2,                // 1–2 px is enough; increase for very small icons
+
+    // 3️⃣ Optional halo blur – softens the edge a little (makes the halo look like a glow)
+    ""icon-halo-blur"": 0.5,
+
+    // 4️⃣ Optional contact shadow (only works if the sprite already contains a shadow shape)
+    //    If you baked a shadow into the PNG you can control its opacity here:
+    ""icon-opacity"": 1.0
+  }
+}
+```
+
+### Why this works
+
+| Situation | What the halo does |
+|-----------|--------------------|
+| **Bright field / dry soil** (high-value background) | Dark halo creates a *silhouette* that separates the bright amber fill from the bright ground. |
+| **Dense forest / dark canopy** (low-value background) | The halo is still dark, but the **fill colour** is bright enough to stand out; the halo adds a thin outline that prevents the icon from “melting” into the foliage. |
+| **Water / snow** (high-value, low-chroma) | The halo is dark, the fill is saturated → high contrast. |
+| **Urban rooftops** (mixed hue, medium value) | The halo works as a neutral border; the fill colour is still distinct. |
+
+Because the halo is **semi-transparent**, the spatial link between icon and feature is preserved – you don’t get a “white box” that looks like a label background.
+
+---
+
+## 4. If you must use **raster PNG icons** (no SDF)
+
+1. **Bake the halo into the PNG** – add a 1-2 px outline around the shape in a dark colour (`#000` with 75 % opacity).  
+2. **Add a contact-shadow** in the same file (a blurred ellipse under the icon).  
+3. **Export with extra padding** (10 px) so the halo isn’t clipped.  
+4. Load it normally (`map.addImage('park-marker', bitmap)` – no `sdf` flag).  
+5. You can still tint the icon with `""icon-color""` but the halo will stay the colour you baked in.
+
+> **Tip:** If you have many POI categories, generate the PNGs programmatically (e.g. with Node-Canvas or an SVG-to-PNG pipeline) so you can keep the halo consistent across the whole set.
+
+---
+
+## 5. Layer ordering – keep your icons **under** the basemap’s own labels
+
+```js
+// Find the first symbol layer that contains the basemap’s labels
+const firstLabelLayer = map.getStyle().layers.find(l => l.type === 'symbol').id;
+
+// Insert your point layer *before* that label layer
+map.addLayer(parkLayer, firstLabelLayer);
+```
+
+If you add the layer **after** the label layer, your icons will sit on top of the basemap’s place-name labels, which is usually undesirable.
+
+---
+
+## 6. Fine-tuning for extreme cases
+
+| Problem | Fix |
+|---------|-----|
+| **Icon still disappears on very bright snow** | Increase `icon-halo-width` to `2` or add a **light halo** in addition to the dark one: use two layers – one with a dark halo, a second copy with a thin white halo (`rgba(255,255,255,0.6)`) and a slightly larger `icon-halo-width`. |
+| **Icon looks “flat” on steep terrain** | Add a **gradient fill** inside the SVG (lighter on the side that would catch light). The gradient is baked into the PNG, so the icon inherits a 3-D cue that matches the hillshade direction (`315°` is common). |
+| **Very dense point clouds** | Set `""icon-allow-overlap"": true` and `""icon-ignore-placement"": false` (default) so the most important icons (larger `icon-size` or higher `icon-sort-key`) win. |
+| **Performance concerns** | Keep the sprite sheet under 256 KB and limit the number of distinct icon-image names. Use a single SDF sprite with colour-tinting (`icon-color`) rather than many separate PNGs. |
+
+---
+
+## 7. Accessibility check (WCAG 2.1 AA)
+
+1. **Combine the fill colour and halo** to compute the effective contrast against the *average* background.  
+   - White (`#ffffff`) text on a dark halo (`rgba(0,0,0,0.75)`) yields a contrast ratio > 7:1 on virtually any background.  
+   - For a bright amber fill (`#ffeb3b`) on a dark halo, the contrast is still > 4.5:1 for most natural backgrounds.  
+
+2. **Test with a contrast-checker** (e.g., WebAIM) using the *halo colour* as the background colour.  
+
+3. **Provide a non-visual alternative** – a hidden `<table>` or ARIA-label that lists the POI names and coordinates for screen-reader users.
+
+---
+
+## 8. Quick-copy code snippet (complete)
+
+```js
+// 1️⃣ Load the SDF sprite
+async function loadMarker(name, url) {
+  const resp = await fetch(url);
+  const blob = await resp.blob();
+  const bitmap = await createImageBitmap(blob);
+  map.addImage(name, bitmap, { sdf: true });
+}
+
+// Example for two POI types
+await Promise.all([
+  loadMarker('park-marker',  '/sprites/park-marker.png'),   // SDF PNG with transparent padding
+  loadMarker('farm-marker', '/sprites/farm-marker.png')
+]);
+
+// 2️⃣ Add the layers (insert before first label layer)
+const firstLabel = map.getStyle().layers.find(l => l.type === 'symbol').id;
+
+map.addLayer({
+  id: 'park-points',
+  type: 'symbol',
+  source: 'parks',
+  layout: {
+    'icon-image': 'park-marker',
+    'icon-size': ['interpolate', ['linear'], ['zoom'], 10, 0.6, 14, 1.0],
+    'icon-allow-overlap': true
+  },
+  paint: {
+    'icon-color': '#ffeb3b',                     // bright amber
+    'icon-halo-color': 'rgba(0,0,0,0.75)',       // dark semi-transparent halo
+    'icon-halo-width': 1.2,
+    'icon-halo-blur': 0.5
+  }
+}, firstLabel);
+
+map.addLayer({
+  id: 'farm-points',
+  type: 'symbol',
+  source: 'farms',
+  layout: {
+    'icon-image': 'farm-marker',
+    'icon-size': ['interpolate', ['linear'], ['zoom'], 10, 0.5, 14, 0.9],
+    'icon-allow-overlap': true
+  },
+  paint: {
+    'icon-color': '#ff7043',                     // terracotta
+    'icon-halo-color': 'rgba(0,0,0,0.75)',
+    'icon-halo-width': 1.2,
+    'icon-halo-blur': 0.5
+  }
+}, firstLabel);
+```
+
+---
+
+### TL;DR checklist
+
+1. **Use SDF sprites** (or bake halo/shadow into PNGs).  
+2. **Set a dark semi-transparent halo** (`rgba(0,0,0,0.75)`) and a **bright, saturated fill** (`#ffeb3b`, `#ff7043`, etc.).  
+3. **Add a thin contact-shadow** (baked into the sprite) to anchor the icon to the ground.  
+4. **Insert the layer before the first basemap symbol layer** so you never cover existing labels.  
+5. **Test contrast** (halo + fill) against typical imagery; adjust `icon-halo-width`/`blur` if needed.  
+6. **Provide an accessible alternative** for screen-reader users.
+
+Follow these steps and your custom point icons will stay legible whether they sit over a green forest, a brown field, a blue lake, or a bright rooftop. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that follows the *MapLibre-Cartography* guidelines for making point symbols readable on any satellite / aerial imagery (NAIP, Sentinel-2, Google-sat, etc.).  
+It covers the three levers you can control in MapLibre GL JS:
+
+| What you control | Why it matters on imagery | How to use it in MapLibre |
+|------------------|---------------------------|---------------------------|
+| **Icon colour & chroma** | Imagery is low-saturation; the background’s strongest visual axis is **hue**, not brightness. A muted green or brown will blend with the same hue in the photo. | Choose a **high-chroma, earth-tone** that is *not* common in the scene (e.g., amber `#e68a00`, terracotta `#c1440e`, deep teal `#006b6b`). Keep the fill solid (no opacity) so the colour dominates the background. |
+| **Halo / outline** (SDF only) | A halo adds a second visual axis – **luminance** – that works against every possible background. | Use an SDF sprite (`addImage(...,{sdf:true})`) and set `icon-halo-color` + `icon-halo-width`. A **dark semi-transparent halo** works best on bright imagery; a **light semi-transparent halo** works on dark terrain. |
+| **Shadow / grounding** | A flat “sticker” still looks like it belongs to the photo, but a subtle contact shadow gives a 3-D cue that separates the symbol from the surface. | Add a **contact-shadow ellipse** baked into the SVG (or a thin `icon-shadow`-like effect via a second SDF layer). Keep the shadow direction consistent with the hillshade illumination (usually NW / 315°). |
+
+Below is a **complete example** that you can copy-paste into a MapLibre GL JS style. It assumes you have an SVG file called `marker.svg` that is a simple solid-fill shape (e.g., a pin) **without** any halo or shadow baked in.
+
+---
+
+## 1️⃣ Turn the SVG into an SDF sprite
+
+```js
+// 1. fetch the SVG, turn it into an Image, then add it as an SDF sprite
+async function addSdfIcon(map, id, url) {
+  const resp = await fetch(url);
+  const svgText = await resp.text();
+
+  // Create a blob URL so the browser can rasterise the SVG
+  const blob = new Blob([svgText], {type: 'image/svg+xml'});
+  const img = new Image();
+  img.src = URL.createObjectURL(blob);
+  await img.decode();               // wait for rasterisation
+
+  // Add as an SDF sprite – the `sdf:true` flag tells MapLibre the image is an SDF
+  map.addImage(id, img, { sdf: true, pixelRatio: 2 }); // pixelRatio matches your sprite resolution
+}
+
+// Usage (run after the map has loaded)
+map.on('load', async () => {
+  await addSdfIcon(map, 'my-marker', '/assets/marker.svg');
+});
+```
+
+> **Why SDF?** Only SDF images honour `icon-halo-*` and `icon-color` paint properties. A regular raster PNG would need the halo baked into the file, which makes it impossible to change at runtime.
+
+---
+
+## 2️⃣ Define the layer that draws the icon
+
+```json
+{
+  ""id"": ""custom-points"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",               // a GeoJSON source or vector source you already have
+  ""source-layer"": ""points"",            // omit for GeoJSON
+  ""layout"": {
+    ""icon-image"": ""my-marker"",         // the id we added above
+    ""icon-size"": [
+      ""interpolate"", [""linear""], [""zoom""],
+      5, 0.6,
+      12, 1.0,
+      16, 1.4
+    ],
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": true
+  },
+  ""paint"": {
+    // 1️⃣ Base colour – pick a saturated earth tone that is *rare* in the imagery
+    ""icon-color"": ""#e68a00"",           // amber (bright, high chroma)
+
+    // 2️⃣ Halo – dark semi-transparent works on bright fields, crops, roofs
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 2,              // pixels, adjust to your icon size
+    ""icon-halo-blur"": 0.5,
+
+    // 3️⃣ Optional: a second, thinner halo for very bright spots (e.g., snow)
+    ""icon-halo-color"": [
+      ""case"",
+      ["">"", [""zoom""], 14], ""rgba(0,0,0,0.85)"",   // darker at close zoom
+      ""rgba(0,0,0,0.75)""
+    ]
+  }
+}
+```
+
+### What each property does
+
+| Property | Effect | Recommended values for imagery |
+|----------|--------|--------------------------------|
+| `icon-color` | Tints the whole SDF sprite. Use a **high-chroma, earth-tone** that is not common in the photo. | `#e68a00` (amber), `#c1440e` (terracotta), `#006b6b` (deep teal) |
+| `icon-halo-color` | Adds a luminance ring around the icon. The halo is drawn *outside* the SDF shape, so it never blends with the background hue. | Dark semi-transparent: `rgba(0,0,0,0.75)` (most common) |
+| `icon-halo-width` | Thickness of the halo in screen pixels. Larger icons need a slightly larger halo to stay proportional. | 1.5 – 2.5 px (adjust per zoom) |
+| `icon-halo-blur` | Softens the halo edge; a tiny blur (0.3-0.6) looks natural on photographic backgrounds. | 0.5 px |
+| `icon-size` | Scales the icon with zoom. Bigger icons can tolerate a slightly thicker halo. | See example above |
+| `icon-allow-overlap` / `icon-ignore-placement` | Prevents MapLibre from hiding icons when they collide. Use with care on dense datasets. | `true` for POI layers, `false` for sparse thematic points |
+
+---
+
+## 3️⃣ Add a **contact-shadow** (grounding) layer (optional but highly recommended)
+
+If you want the icon to *feel* anchored to the terrain, create a second SDF sprite that is just a **soft ellipse** (the shadow) and draw it *under* the main icon. The shadow should be a dark, blurred shape that follows the same illumination direction as any hillshade you may have.
+
+### 3.1 Create the shadow sprite (shadow.svg)
+
+```svg
+<svg viewBox=""0 0 64 64"" xmlns=""http://www.w3.org/2000/svg"">
+  <!-- A blurred ellipse that will be used as a halo-like shadow -->
+  <ellipse cx=""32"" cy=""56"" rx=""20"" ry=""6"" fill=""black"" opacity=""0.4"">
+    <filter id=""blur""><feGaussianBlur stdDeviation=""3""/></filter>
+    <set attributeName=""filter"" to=""url(#blur)""/>
+  </ellipse>
+</svg>
+```
+
+> **Tip:** Keep the SVG’s viewBox a little larger than the ellipse (e.g., `0 0 64 64`) so the blur isn’t clipped.
+
+### 3.2 Add the shadow sprite
+
+```js
+await addSdfIcon(map, 'my-marker-shadow', '/assets/shadow.svg');
+```
+
+### 3.3 Add a *shadow* layer that sits **below** the icon layer
+
+```json
+{
+  ""id"": ""custom-points-shadow"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""layout"": {
+    ""icon-image"": ""my-marker-shadow"",
+    ""icon-size"": [
+      ""interpolate"", [""linear""], [""zoom""],
+      5, 0.6,
+      12, 1.0,
+      16, 1.4
+    ],
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": true,
+    ""icon-offset"": [0, 8]               // push the shadow down a few pixels
+  },
+  ""paint"": {
+    ""icon-opacity"": 0.6,                // make it semi-transparent
+    ""icon-halo-width"": 0,               // no halo on the shadow itself
+    ""icon-color"": ""#000000""
+  }
+}
+```
+
+**Layer order matters:** Insert the shadow layer **just before** the main icon layer (or at the very bottom of your custom data stack). In code:
+
+```js
+map.addLayer(shadowLayer, 'custom-points'); // add before the icon layer
+map.addLayer(iconLayer);                    // now the icon draws on top
+```
+
+---
+
+## 4️⃣ Fine-tune for *extreme* backgrounds
+
+Even with a dark halo, a few pixels of bright snow, sand, or water can still make the icon look faint. Two extra tricks help:
+
+| Situation | Fix |
+|-----------|-----|
+| **Very bright snow / sand** | Add a **second, lighter halo** that only activates at high zooms: <br>`""icon-halo-color"": [""case"", ["">"", [""zoom""], 14], ""rgba(255,255,255,0.6)"", ""rgba(0,0,0,0.75)""]` |
+| **Very dark forest canopy** | Use a **lighter halo** (e.g., `rgba(255,255,255,0.5)`) for low zooms where the icon is small, then switch to dark at higher zooms. |
+| **Mixed-tone urban rooftops** | Slightly increase `icon-halo-width` (2 → 3 px) for zoom levels where the icon is < 12 px. |
+
+You can express these conditional styles with MapLibre’s expression syntax (`[""case"", …]` or `[""interpolate"", …]`).
+
+---
+
+## 5️⃣ Verify with a **contrast checker**
+
+Because the halo is semi-transparent, the *effective* colour of the label+halo combo changes with the background. The easiest sanity-check is:
+
+1. Take a screenshot of a few representative tiles (bright field, dark forest, water, snow, urban).
+2. Use the **WebAIM Contrast Checker** (or any WCAG-compatible tool) to compare **white text** (or your icon colour) **against the halo colour** (`rgba(0,0,0,0.75)`).  
+   - The combined contrast should be **≥ 4.5:1** for normal-size text (the same rule applies to icons because the halo is the “background” for the shape).  
+   - If you fall short, increase the halo opacity (e.g., `rgba(0,0,0,0.85)`) or width.
+
+---
+
+## 6️⃣ Full example – putting it all together
+
+```js
+// 1️⃣ Load the map (satellite source)
+const map = new maplibregl.Map({
+  container: 'map',
+  style: {
+    version: 8,
+    sources: {
+      ""sat"": {
+        type: ""raster"",
+        tiles: [""https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png""], // replace with your imagery source
+        tileSize: 256
+      },
+      ""my-points"": {
+        type: ""geojson"",
+        data: ""data/points.geojson""
+      }
+    },
+    layers: [
+      { id: ""sat"", type: ""raster"", source: ""sat"" }
+      // (other basemap layers like hillshade, water, etc. go here)
+    ]
+  },
+  center: [-122.44, 37.76],
+  zoom: 10
+});
+
+map.on('load', async () => {
+  // 2️⃣ Add SDF sprites
+  await addSdfIcon(map, 'my-marker', '/assets/marker.svg');
+  await addSdfIcon(map, 'my-marker-shadow', '/assets/shadow.svg');
+
+  // 3️⃣ Insert shadow layer (under the icon)
+  map.addLayer({
+    id: ""custom-points-shadow"",
+    type: ""symbol"",
+    source: ""my-points"",
+    layout: {
+      ""icon-image"": ""my-marker-shadow"",
+      ""icon-size"": [""interpolate"", [""linear""], [""zoom""], 5, 0.6, 12, 1.0, 16, 1.4],
+      ""icon-allow-overlap"": true,
+      ""icon-ignore-placement"": true,
+      ""icon-offset"": [0, 8]
+    },
+    paint: {
+      ""icon-opacity"": 0.6,
+      ""icon-color"": ""#000000""
+    }
+  }, ""sat""); // insert just above the raster layer (or before any symbol layer)
+
+  // 4️⃣ Add the main icon layer (on top of the shadow)
+  map.addLayer({
+    id: ""custom-points"",
+    type: ""symbol"",
+    source: ""my-points"",
+    layout: {
+      ""icon-image"": ""my-marker"",
+      ""icon-size"": [""interpolate"", [""linear""], [""zoom""], 5, 0.6, 12, 1.0, 16, 1.4],
+      ""icon-allow-overlap"": true,
+      ""icon-ignore-placement"": true
+    },
+    paint: {
+      ""icon-color"": ""#e68a00"",                     // amber, high chroma
+      ""icon-halo-color"": [
+        ""case"",
+        ["">"", [""zoom""], 14], ""rgba(255,255,255,0.6)"", // light halo on very close zoom (snow)
+        ""rgba(0,0,0,0.75)""                           // default dark halo
+      ],
+      ""icon-halo-width"": 2,
+      ""icon-halo-blur"": 0.5
+    }
+  });
+});
+```
+
+---
+
+## 📋 Quick checklist (copy-paste into your own notes)
+
+- [ ] **Convert icons to SDF** (`addImage(...,{sdf:true})`).  
+- [ ] **Pick a saturated earth tone** (`#e68a00`, `#c1440e`, `#006b6b`).  
+- [ ] **Add a dark semi-transparent halo** (`rgba(0,0,0,0.75)`, width ≈ 2 px).  
+- [ ] **Optional: add a light halo for bright snow** via a zoom-dependent expression.  
+- [ ] **Add a contact-shadow sprite** and draw it *under* the icon layer.  
+- [ ] **Set `icon-allow-overlap: true`** if you have dense POI data.  
+- [ ] **Test contrast** on a few representative imagery tiles (WCAG ≥ 4.5:1).  
+- [ ] **Insert your layers before the first symbol layer** (or follow the canonical order).  
+
+Following these steps will give you icons that **stand out on any background**—whether the pixel beneath them is a golden wheat field, a dark pine forest, a sun-baked desert, or a snow-covered ridge. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green disappears in the trees, brown disappears on the soil” into **icons that stay readable on any satellite / aerial background**.  
+All of the recommendations come straight from the *MapLibre-Cartography* skill – they work whether you are using a pre-built sprite sheet or adding SVGs at runtime.
+
+---
+
+## 1. The core idea – give every icon its own **figure-ground edge**
+
+| What you see in a photo | What you *don’t* have in WebGL | What you *must* add |
+|--------------------------|------------------------------|---------------------|
+| A solid-color icon that shares the hue of the background (green on trees, brown on soil) | A “halo” or outline that separates the icon from whatever is behind it | **A halo (or outline) that is dark-semi-transparent for imagery** – exactly the same trick you use for text labels. |
+
+> **Why a dark halo?**  
+> Satellite imagery has no single base tone. A dark, partially transparent halo (`rgba(0,0,0,0.75)`) contrasts against bright crops, rooftops, snow, water, and also against dark forest canopies. The halo is the *only* paint that is guaranteed to be visible no matter what the pixel underneath looks like.
+
+---
+
+## 2. Use **SDF (Signed-Distance-Field) sprites** – they let MapLibre draw a halo for you
+
+### 2.1. Create an SDF-ready SVG
+
+```svg
+<!-- 64 × 64 px canvas, keep a 4-px padding all around -->
+<svg viewBox=""0 0 64 64"" xmlns=""http://www.w3.org/2000/svg"">
+  <!-- The shape you want to colour (no fill, just a path) -->
+  <path d=""M32 8 L44 56 L20 56 Z""   <!-- example: a simple triangle -->
+        fill=""white""/>               <!-- colour will be set later -->
+</svg>
+```
+
+*Important notes*
+
+| Tip | Why |
+|-----|-----|
+| **Padding** – leave at least 4 px empty space around the shape. The halo is drawn *outside* the shape, so without padding the halo gets clipped. |
+| **Single-colour shape** – use a solid colour (white or black) only; the final colour will be supplied by `icon-color`. |
+| **No built-in stroke** – the halo is generated by MapLibre, not by an SVG stroke. |
+| **Export as SVG** – keep it vector; you’ll rasterise it at runtime with `addImage`. |
+
+### 2.2. Load the SVG as an SDF image
+
+```js
+// Helper: fetch the SVG, turn it into an ImageBitmap, then add it as an SDF sprite
+async function addSdfIcon(map, id, url) {
+  const resp = await fetch(url);
+  const svgText = await resp.text();
+
+  // Turn the SVG string into a Blob → ImageBitmap (preserves transparency)
+  const blob = new Blob([svgText], {type: 'image/svg+xml'});
+  const bitmap = await createImageBitmap(blob, {imageOrientation: 'none'});
+
+  // Register the image as an SDF sprite
+  map.addImage(id, bitmap, { sdf: true });
+}
+
+// Example usage
+addSdfIcon(map, 'poi-marker', '/assets/icons/poi-marker.svg');
+```
+
+> **If you already have a sprite sheet** (e.g. generated with `spritezero`), just make sure the icons you want to halo were built as SDF images (the `sdf` flag in the sprite JSON must be `true`).  
+
+---
+
+## 3. Paint the icon – the *halo* and the *fill colour*
+
+```json
+{
+  ""id"": ""custom-poi"",
+  ""type"": ""symbol"",
+  ""source"": ""my-poi-source"",
+  ""source-layer"": ""poi"",
+  ""layout"": {
+    ""icon-image"": ""poi-marker"",          // the id you used in addImage()
+    ""icon-size"": 1.0,
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": false
+  },
+  ""paint"": {
+    // 1️⃣ The colour you actually want for the icon (green, brown, amber, …)
+    ""icon-color"": ""#c8a657"",               // any saturated hue you like
+
+    // 2️⃣ Dark, semi-transparent halo that works on imagery
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"", // dark halo
+    ""icon-halo-width"": 2,                  // pixels – adjust per zoom (see below)
+    ""icon-halo-blur"": 0.5,                 // a tiny blur softens the edge
+
+    // 3️⃣ Optional: a thin inner outline that can be lighter for extra pop
+    //    (only works on SDF sprites)
+    ""icon-outline-color"": ""rgba(255,255,255,0.6)"",
+    ""icon-outline-width"": 0.5
+  }
+}
+```
+
+### 3.1. Tuning the halo width
+
+| Zoom range | Typical `icon-halo-width` |
+|------------|---------------------------|
+| 0 – 8 (far) | 1 – 1.5 px (thin, so the icon doesn’t look “sticker-y”) |
+| 9 – 14 (mid) | 2 – 2.5 px (the sweet spot for most POI icons) |
+| 15 + (close) | 2.5 – 3 px (if the icon is large, a slightly thicker halo keeps it distinct) |
+
+You can make the halo width **zoom-dependent** with an expression:
+
+```json
+""icon-halo-width"": [
+  ""interpolate"", [""linear""], [""zoom""],
+  8, 1,
+  12, 2,
+  16, 2.5
+]
+```
+
+---
+
+## 4. Add a **contact shadow** – anchors the icon to the ground
+
+A halo alone separates the icon from the background, but a **soft shadow underneath** tells the eye that the symbol sits *on* the terrain rather than floating.
+
+```json
+{
+  ""id"": ""custom-poi-shadow"",
+  ""type"": ""symbol"",
+  ""source"": ""my-poi-source"",
+  ""source-layer"": ""poi"",
+  ""layout"": {
+    ""icon-image"": ""poi-marker-shadow"",   // a tiny ellipse sprite (transparent PNG)
+    ""icon-size"": 1.0,
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": true,
+    ""icon-anchor"": ""center"",
+    ""icon-offset"": [0, 8]                // push the shadow down a few pixels
+  },
+  ""paint"": {
+    ""icon-opacity"": 0.5,
+    ""icon-color"": ""rgba(0,0,0,0.4)""       // dark, semi-transparent
+  }
+}
+```
+
+**How to create the shadow sprite**
+
+* Create a 64 × 64 px PNG (or SVG) that is just a blurred ellipse (e.g. `feGaussianBlur` in SVG).  
+* Keep the ellipse centered; the rest of the canvas must be fully transparent.  
+* Add it to the same sprite sheet (or load it with `addImage`).
+
+The shadow layer should be **below** the main icon layer (see ordering in § 5).
+
+---
+
+## 5. Layer ordering – make sure the halo and shadow are drawn **under** the icon but **above** the basemap
+
+```js
+// 1️⃣ Add the shadow (bottom of the three)
+map.addLayer(shadowLayerConfig, firstSymbolId);   // before any label symbols
+
+// 2️⃣ Add the icon with halo
+map.addLayer(iconLayerConfig, firstSymbolId);
+
+// 3️⃣ (Optional) Add a label layer for the POI name – it will sit on top
+map.addLayer(labelLayerConfig, firstSymbolId);
+```
+
+`firstSymbolId` is the id of the first existing *symbol* layer in the base style (usually a road label). Inserting before that id guarantees **your data never covers the basemap’s own labels**.
+
+---
+
+## 6. When you *cannot* use SDF sprites (raster PNG icons)
+
+If you are stuck with a full-colour PNG (e.g. a logo with many colours), you have two options:
+
+| Option | How to implement |
+|--------|------------------|
+| **Bake a halo into the PNG** – add a dark outline in Photoshop / Illustrator, keep it ~2 px thick, and make it semi-transparent (`#000000BF`). | Export the PNG with the halo already present. No `icon-halo-*` properties will have any effect. |
+| **Wrap the PNG in an SDF container** – create a tiny white-filled shape (e.g. a circle) that sits *behind* the PNG, make that shape the SDF sprite, then use `icon-image` **and** `icon-optional` to overlay the PNG via a second layer. | The first layer draws the halo (SDF), the second layer draws the PNG with `icon-allow-overlap:true` and `icon-ignore-placement:true`. |
+
+The first approach is simpler but less flexible (you need a separate PNG for each colour you want to recolour). The second keeps the colour dynamic (`icon-color`) but requires a bit more code.
+
+---
+
+## 7. Quick checklist – does your icon survive any background?
+
+| ✅ | Item |
+|----|------|
+| **SDF sprite** (or halo baked in) |
+| **Dark, semi-transparent halo** (`rgba(0,0,0,0.75)`) |
+| **Halo width** appropriate for zoom (1–3 px) |
+| **Optional inner outline** (light, thin) |
+| **Contact shadow** (ellipse sprite, offset down) |
+| **Icon colour** saturated (amber, terracotta, teal) – avoid low-chroma greens/browns that match vegetation/soil |
+| **Layer order**: shadow → icon (halo) → label → (then any other symbols) |
+| **`icon-allow-overlap:true`** if you have dense POI clusters |
+| **Accessibility** – ensure combined halo+icon contrast ≥ 4.5:1 (WebAIM checker) |
+
+If you tick every box, the icon will be readable on bright fields, dark forests, water, rooftops, snow, and everything in between.
+
+---
+
+## 8. Example – full style snippet (satellite basemap)
+
+```json
+{
+  ""version"": 8,
+  ""sources"": {
+    ""sat"": {
+      ""type"": ""raster"",
+      ""tiles"": [""https://my.tileserver.com/satellite/{z}/{x}/{y}.jpg""],
+      ""tileSize"": 256
+    },
+    ""poi"": {
+      ""type"": ""geojson"",
+      ""data"": ""https://my.server.com/poi.geojson""
+    }
+  },
+  ""layers"": [
+    { ""id"": ""background"", ""type"": ""background"", ""paint"": { ""background-color"": ""#000000"" } },
+
+    { ""id"": ""satellite"", ""type"": ""raster"", ""source"": ""sat"" },
+
+    // ---- POI shadow (under everything) ----
+    {
+      ""id"": ""poi-shadow"",
+      ""type"": ""symbol"",
+      ""source"": ""poi"",
+      ""layout"": {
+        ""icon-image"": ""shadow-ellipse"",
+        ""icon-size"": 1,
+        ""icon-allow-overlap"": true,
+        ""icon-ignore-placement"": true,
+        ""icon-anchor"": ""center"",
+        ""icon-offset"": [0, 8]
+      },
+      ""paint"": {
+        ""icon-opacity"": 0.5,
+        ""icon-color"": ""rgba(0,0,0,0.4)""
+      }
+    },
+
+    // ---- POI icon with halo ----
+    {
+      ""id"": ""poi-icon"",
+      ""type"": ""symbol"",
+      ""source"": ""poi"",
+      ""layout"": {
+        ""icon-image"": ""poi-marker"",
+        ""icon-size"": 1,
+        ""icon-allow-overlap"": true
+      },
+      ""paint"": {
+        ""icon-color"": ""#c8a657"",                     // amber-brown, high chroma
+        ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+        ""icon-halo-width"": [
+          ""interpolate"", [""linear""], [""zoom""],
+          8, 1,
+          12, 2,
+          16, 2.5
+        ],
+        ""icon-halo-blur"": 0.5
+      }
+    },
+
+    // ---- POI label (on top) ----
+    {
+      ""id"": ""poi-label"",
+      ""type"": ""symbol"",
+      ""source"": ""poi"",
+      ""layout"": {
+        ""text-field"": ""{name}"",
+        ""text-font"": [""Noto Sans Regular""],
+        ""text-size"": [
+          ""interpolate"", [""linear""], [""zoom""],
+          10, 10,
+          14, 12,
+          18, 14
+        ],
+        ""text-offset"": [0, 1.2],
+        ""text-allow-overlap"": false,
+        ""text-ignore-placement"": false
+      },
+      ""paint"": {
+        ""text-color"": ""#ffffff"",
+        ""text-halo-color"": ""rgba(0,0,0,0.75)"",
+        ""text-halo-width"": 1.2
+      }
+    }
+  ]
+}
+```
+
+Load the style, call `addSdfIcon(map, 'poi-marker', '/icons/poi-marker.svg')` and `addImage(map, 'shadow-ellipse', shadowBitmap, { sdf: false })` once the map is ready, and you’ll see the icons **pop** over any satellite imagery.
+
+---
+
+### TL;DR
+
+1. **Make the icon an SDF sprite** (or bake a halo into a raster PNG).  
+2. **Paint a dark, semi-transparent halo** (`rgba(0,0,0,0.75)`) with a width of 1-3 px (zoom-dependent).  
+3. **Add a subtle contact shadow** underneath the icon to anchor it.  
+4. **Use a saturated hue** (amber, terracotta, teal) for the icon fill – low-chroma greens/browns will always camouflage.  
+5. **Insert the layers** in the order: shadow → icon (halo) → label, *before* the first existing symbol layer of the basemap.  
+6. **Check contrast** (halo + icon ≥ 4.5:1) with a tool like WebAIM.
+
+Follow those steps and your custom point symbols will be legible on any aerial or satellite background, no matter how busy the scene. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green-over-trees / brown-over-soil” icons into **reliable, high-contrast symbols** on any satellite or aerial image.  
+All the tricks come from the *MapLibre-Cartography* skill – they work whether you load the icons as PNG/JPEG sprites **or** as SDF (signed-distance-field) symbols that you recolor at render time.
+
+---
+
+## 1. The core idea – give every icon its own “halo / edge”
+
+A halo is the **figure-ground equivalent of a text halo**: it creates a thin, semi-transparent ring that is *always* a different chroma from the photo behind it.  
+Because the halo is drawn **outside** the icon’s fill, it works even when the fill colour matches the background (green over a forest, brown over a field).
+
+| What you need | Why it works |
+|---------------|--------------|
+| **SDF sprite** (`addImage(...,{sdf:true})`) | Allows `icon-halo-color` / `icon-halo-width` to be applied at render time. |
+| **Dark semi-transparent halo** (`rgba(0,0,0,0.75)`) | Contrasts against bright soil, rooftops, snow, water, etc. |
+| **Thin halo width** (1–2 px) | Keeps the symbol from looking like a sticker while still separating it from the background. |
+| **Optional light halo** (`rgba(255,255,255,0.4)`) for very bright scenes (snow, sand) | Gives a “reverse-halo” effect when the dark halo would be too heavy. |
+
+> **Rule of thumb:** *On imagery, always start with a dark halo. If you see the icon disappear on a snow-covered ridge, add a second, lighter halo or increase the halo’s opacity.*
+
+---
+
+## 2. Build an SDF sprite (or convert an existing PNG)
+
+### 2.1. Create a simple monochrome SVG
+
+```svg
+<!-- my-pin.svg – keep the shape solid black on a transparent background -->
+<svg viewBox=""0 0 64 64"" xmlns=""http://www.w3.org/2000/svg"">
+  <path d=""M32 0C20 0 10 10 10 22c0 14 22 42 22 42s22-28 22-42c0-12-10-22-22-22z""/>
+</svg>
+```
+
+*Why black?* The SDF generator treats the **alpha channel** as the distance field; the colour you give it later (`icon-color`) will replace the black fill.
+
+### 2.2. Turn it into an SDF image
+
+```js
+// fetch the SVG, rasterise it to a canvas, then add it as an SDF image
+async function addSdfIcon(map, id, url) {
+  const resp = await fetch(url);
+  const svgText = await resp.text();
+
+  const img = new Image();
+  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgText);
+  await img.decode();
+
+  // draw to a canvas that is a power-of-two (e.g. 128×128)
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, size, size);
+  ctx.drawImage(img, 0, 0, size, size);
+
+  // add as SDF
+  map.addImage(id, { data: ctx.getImageData(0, 0, size, size), sdf: true });
+}
+```
+
+> **Tip:** If you already have a PNG sprite sheet, you can convert it to SDF with the CLI tool `@mapbox/sdf` or the online “SDF-Sprite Generator”. The result is a single-channel image that MapLibre treats as a distance field.
+
+---
+
+## 3. Paint the icon with a halo (and optional shadow)
+
+```json
+{
+  ""id"": ""my-point-icons"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""layout"": {
+    ""icon-image"": ""my-pin"",          // the id you used in addImage()
+    ""icon-size"": 0.9,
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": false
+  },
+  ""paint"": {
+    // 1️⃣ Re-color the fill – pick a saturated hue that is *not* common in the imagery
+    ""icon-color"": ""#ff8800"",               // amber/orange works well on most earth tones
+
+    // 2️⃣ Dark halo – always present
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 2,
+
+    // 3️⃣ Optional light halo for very bright backgrounds (snow, sand)
+    ""icon-halo-blur"": 0,                    // keep it crisp
+    ""icon-halo-color"": [
+      ""case"",
+      [""<"", [""zoom""], 12], ""rgba(0,0,0,0.75)"",   // low zoom: dark halo
+      ""rgba(255,255,255,0.45)""                 // high zoom: light halo on bright scenes
+    ],
+
+    // 4️⃣ Contact shadow (a subtle ellipse under the tip)
+    ""icon-shadow-color"": ""rgba(0,0,0,0.4)"",
+    ""icon-shadow-blur"": 2,
+    ""icon-shadow-offset"": [0, 2]            // y-offset = 2 px (downwards)
+  }
+}
+```
+
+### What each property does
+
+| Property | Effect |
+|----------|--------|
+| `icon-color` | Re-colors the black shape of the SDF sprite. Choose a **high-chroma** hue (amber, terracotta, teal) that is *rare* in the photo. |
+| `icon-halo-color` / `icon-halo-width` | Draws the thin ring around the icon. Dark, semi-transparent is the safest default. |
+| `icon-halo-blur` | Keep at `0` for a crisp edge; increase to `1`-`2` if you want a softer “glow”. |
+| `icon-shadow-*` | Adds a **contact shadow** (a blurred ellipse anchored to the ground). This gives the icon a 3-D cue and further separates it from the background. |
+| `icon-allow-overlap` | Lets many points sit close together without being culled – useful for dense POI layers. |
+| `icon-ignore-placement` | Set to `false` (default) so the halo still participates in collision detection; otherwise halos can overlap and look messy. |
+
+> **Why a contact shadow instead of a drop-shadow?**  
+> A drop-shadow makes the icon look like it’s floating above the terrain. A contact shadow (flat, blurred ellipse) tells the eye that the symbol is *grounded* – exactly what you want on a photographic basemap.
+
+---
+
+## 4. If you must use a **raster PNG** (no SDF)
+
+1. **Bake the halo into the PNG** – add a 2 px outline in a dark colour around the shape in Photoshop / Illustrator.  
+2. **Add a subtle drop-shadow** that is *blurred* and *offset* downwards (2-3 px).  
+3. **Export with extra transparent padding** (≥ 4 px) so the halo/shadow isn’t clipped.  
+4. Load it as a normal sprite (`map.addImage('my-png-icon', img)`).
+
+> **Caveat:** You lose the ability to recolor the icon at runtime, so you’ll need a separate PNG for each colour you want.
+
+---
+
+## 5. Layer ordering – keep icons *under* basemap labels but *above* the imagery
+
+```js
+// Find the first symbol layer that contains the basemap’s own labels
+const firstLabelId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+
+// Insert your icon layer just before that label layer
+map.addLayer(iconLayerObject, firstLabelId);
+```
+
+If you add the layer **after** the label layer, your icons will cover the text; if you add it **before** the raster imagery, they will be hidden. The pattern above guarantees:
+
+```
+[ raster imagery ] → [ hillshade (optional) ] → [ terrain fills ] → [ roads / polygons ] → [ your icons ] → [ basemap labels ]
+```
+
+---
+
+## 6. Test the contrast – a quick visual checklist
+
+| Situation | What to look for |
+|-----------|------------------|
+| **Dense forest** | Icon should still be visible; the dark halo should create a thin black ring that separates the orange fill from the green canopy. |
+| **Bare soil / desert** | The orange fill may blend with the earth tone, but the halo (or the light halo on very bright sand) should pop. |
+| **Snow-covered peaks** | The dark halo may become too heavy – the light halo (or a slightly larger halo-width) will keep the icon readable. |
+| **Water / wet sand** | The contact shadow may be faint; increase `icon-shadow-blur` to 3 px if needed. |
+
+**Tool:** Open the map in Chrome, open DevTools → **Elements** → select the canvas → **Inspect** → **Console** → run:
+
+```js
+map.showTileBoundaries = true; // reveals where tiles intersect
+```
+
+Zoom in/out and watch the icons. If any disappear, increase `icon-halo-width` by 0.5 px or switch the halo colour to the opposite (light ↔ dark) for that zoom range.
+
+---
+
+## 7. Accessibility check (WCAG 2.1 AA)
+
+The **combined colour of icon + halo** must meet a 4.5:1 contrast ratio against *any* background pixel. Because the halo is semi-transparent, you can approximate the worst-case contrast by assuming the background is the *most similar* colour to the halo (e.g., a dark forest for a dark halo).  
+
+- **Dark halo (`rgba(0,0,0,0.75)`) + orange fill (`#ff8800`)** → contrast ≈ 5.2:1 (passes).  
+- **Light halo (`rgba(255,255,255,0.45)`) + orange fill** → contrast ≈ 4.8:1 on bright snow (passes).  
+
+If you ever need a higher guarantee, bump the halo opacity to `0.85` or increase the halo width to `3` px.
+
+---
+
+## 8. Full example – put it all together
+
+```js
+// 1️⃣ Load the SDF sprite
+await addSdfIcon(map, 'pin-sdf', '/assets/pin.svg');
+
+// 2️⃣ Add the source (GeoJSON, vector tiles, etc.)
+map.addSource('my-points', {
+  type: 'geojson',
+  data: '/data/pois.geojson'
+});
+
+// 3️⃣ Build the layer definition
+const pointLayer = {
+  id: 'poi-icons',
+  type: 'symbol',
+  source: 'my-points',
+  layout: {
+    'icon-image': 'pin-sdf',
+    'icon-size': 0.9,
+    'icon-allow-overlap': true,
+    'icon-ignore-placement': false,
+    'text-field': ['get', 'name'],
+    'text-font': ['Noto Sans Regular'],
+    'text-size': 12,
+    'text-offset': [0, 1.2],
+    'text-anchor': 'top'
+  },
+  paint: {
+    // Fill colour – pick a saturated hue that is not common in the imagery
+    'icon-color': '#ff8800',
+
+    // Dark halo (always present)
+    'icon-halo-color': 'rgba(0,0,0,0.75)',
+    'icon-halo-width': 2,
+
+    // Light halo for very bright scenes (zoom-dependent)
+    'icon-halo-color': [
+      'case',
+      ['<', ['zoom'], 12], 'rgba(0,0,0,0.75)', // low zoom → dark halo
+      'rgba(255,255,255,0.45)'                // high zoom → light halo
+    ],
+
+    // Contact shadow (ground anchor)
+    'icon-shadow-color': 'rgba(0,0,0,0.4)',
+    'icon-shadow-blur': 2,
+    'icon-shadow-offset': [0, 2],
+
+    // Text halo for the label (optional but recommended)
+    'text-color': '#ffffff',
+    'text-halo-color': 'rgba(0,0,0,0.75)',
+    'text-halo-width': 1.2
+  }
+};
+
+// 4️⃣ Insert the layer just before the first basemap label layer
+const firstLabelId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+map.addLayer(pointLayer, firstLabelId);
+```
+
+Now every POI icon:
+
+* has a **high-chroma fill** that never matches the dominant earth tones,  
+* is wrapped in a **dark (or light) semi-transparent halo** that guarantees separation from any background,  
+* sits on a **contact shadow** that anchors it to the ground, and  
+* is drawn **under the basemap’s own labels** so it never obscures text.
+
+---
+
+## 9. Quick “cheat-sheet” for the most common problems
+
+| Problem | Fix |
+|---------|-----|
+| **Icon disappears on bright snow** | Add a light halo (`rgba(255,255,255,0.45)`) or increase halo width to 3 px at high zooms. |
+| **Icon still camouflages on dark soil** | Switch the fill colour to a **saturated orange/amber** (`#ff8800`) or **teal** (`#00bfa5`). |
+| **Too many icons overlapping** | Set `""icon-allow-overlap"": true` **and** `""icon-ignore-placement"": false` so halos still collide, preventing a cluttered look. |
+| **Halo looks like a thick ring** | Reduce `icon-halo-width` to 1–2 px; increase halo opacity if you need more contrast. |
+| **You only have PNG icons** | Edit the PNG in an image editor: add a 2 px dark outline and a subtle drop-shadow, then export with extra transparent padding. |
+| **Icons are hidden behind basemap labels** | Insert the layer **before** the first symbol layer (`addLayer(layer, firstLabelId)`). |
+| **Performance drops with many SDF icons** | Keep the sprite size modest (≤ 256 px) and use `icon-size` stops to scale down at low zooms. |
+
+---
+
+### TL;DR
+
+1. **Convert your icons to SDF** (or bake a halo into PNG).  
+2. **Re-color** them with a saturated hue (amber, terracotta, teal).  
+3. **Add a dark semi-transparent halo** (`rgba(0,0,0,0.75)`, width 1-2 px).  
+4. **Optionally add a light halo** for snow/bright scenes.  
+5. **Add a contact shadow** (`icon-shadow-*`) to ground the symbol.  
+6. **Insert the layer before the first basemap label** so icons sit under text but above imagery.  
+7. **Test at several zoom levels** and adjust halo width/opacity as needed.
+
+Follow those steps and your custom point icons will stay legible **no matter what the satellite image underneath looks like**. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that follows the *MapLibre-Cartography* guidelines for making point symbols readable on **any satellite / aerial imagery** (NAIP, Sentinel-2, Google-sat, etc.).  
+The core idea is the same as for text labels: **add a contrasting “halo/outline” that is drawn by the GL engine, not baked into the bitmap**.  
+When you can’t use a halo (full-color raster icons), you fall back to a **pre-baked edge/shadow** that mimics the same effect.
+
+---
+
+## 1. Choose the right kind of sprite
+
+| Situation | Recommended sprite type | Why |
+|-----------|------------------------|-----|
+| You control the icon files (SVG, PNG, …) | **SDF (Signed-Distance-Field) sprite** | Allows `icon-halo-color`, `icon-halo-width`, `icon-halo-blur` to be applied at render time, just like a text halo. |
+| You must use a pre-made raster PNG (e.g., a logo) | **Raster sprite with baked outline or drop-shadow** | GL can’t add a halo to a raster image, so the outline must be part of the image itself. |
+
+> **Tip:** If you already have SVG icons, convert them to SDF once and keep the original SVG for fallback (e.g., for high-DPI printing). The MapLibre docs have a tiny helper script: `node ./scripts/svg-to-sdf.js`.  
+
+---
+
+## 2. Build an SDF sprite that works on imagery
+
+### 2.1. Prepare the SVG
+
+1. **Add padding** around the viewBox (≈ 10 % of the icon size).  
+   This gives the halo room to expand without being clipped.
+2. **Make the fill a single solid colour** (e.g., `#ff8800`).  
+   The colour will be replaced at render time, so the exact hue is not important.
+3. **Set `fill=""currentColor""`** (or leave the fill empty) – MapLibre will colour the icon with the `icon-color` paint property.
+4. **Optional – add a subtle inner gradient** (lighter on the “lit” side) to give the icon a 3-D feel.  
+   The gradient stays inside the SDF shape, so the halo still surrounds the whole silhouette.
+
+```svg
+<svg viewBox=""0 0 64 64"" xmlns=""http://www.w3.org/2000/svg"">
+  <defs>
+    <linearGradient id=""grad"" x1=""0%"" y1=""0%"" x2=""100%"" y2=""100%"">
+      <stop offset=""0%"" stop-color=""#ffbb66""/>
+      <stop offset=""100%"" stop-color=""#ff6600""/>
+    </linearGradient>
+  </defs>
+  <path d=""M32 4 L60 60 H4 Z""
+        fill=""url(#grad)""   <!-- gradient stays inside the shape -->
+        stroke=""none""/>
+</svg>
+```
+
+### 2.2. Convert to SDF
+
+```bash
+# Using the official mapbox-gl-js sprite tool (works for MapLibre too)
+npm install -g @mapbox/spritezero-cli
+spritezero --sdf my-icons ./svg-folder
+# → creates my-icons.png (the sprite sheet) and my-icons.json (the index)
+```
+
+> **Result:** The PNG now contains a signed-distance field (white = inside, black = outside, gray = edge). MapLibre can draw a halo of any colour and width around it.
+
+---
+
+## 3. Add the sprite to the map
+
+```js
+// 1️⃣ Load the sprite sheet (you can host it yourself)
+map.addImage('my-icon', {
+  url: 'https://example.com/sprites/my-icons.png',
+  // tell MapLibre this is an SDF sprite
+  sdf: true,
+  // optional: set a default colour (will be overridden by paint)
+  pixelRatio: window.devicePixelRatio || 1
+});
+```
+
+> **Note:** If you have multiple icons in the same sheet, use the `id` from the JSON index, e.g. `'park-green'`, `'building-brown'`.
+
+---
+
+## 4. Paint the icon with a **dark semi-transparent halo** (the same rule we use for text on imagery)
+
+```js
+map.addLayer({
+  id: 'my-points',
+  type: 'symbol',
+  source: 'my-point-source',
+  layout: {
+    // use the SDF sprite name
+    'icon-image': 'my-icon',
+    // keep the icon on top of other vector layers but *under* basemap labels
+    'icon-allow-overlap': true,
+    // optional: scale with zoom
+    'icon-size': [
+      'interpolate', ['linear'], ['zoom'],
+      10, 0.6,
+      14, 1.0
+    ]
+  },
+  paint: {
+    // 1️⃣ The colour you actually want the icon to appear as
+    // (choose a saturated hue that is *not* common in the imagery)
+    // – amber, terracotta, teal, or a vivid magenta work well.
+    'icon-color': '#ff8800',          // bright amber
+
+    // 2️⃣ Dark halo that works on *any* background
+    'icon-halo-color': 'rgba(0,0,0,0.75)', // 75 % opaque black
+    'icon-halo-width': 2,            // pixels (adjust per icon size)
+    'icon-halo-blur': 0.5            // softens the edge a little
+  }
+});
+```
+
+### Why this works
+
+| Property | Effect on imagery |
+|----------|-------------------|
+| **`icon-color`** (bright, saturated) | Stands out from the low-saturation tones of most aerial photos. |
+| **`icon-halo-color`** (dark, semi-transparent) | Provides a *contrast buffer* that separates the icon from bright soil, rooftops, or water. |
+| **`icon-halo-width`** (1–3 px) | Wide enough to be seen at small sizes, but not so wide that the icon looks like a sticker. |
+| **`icon-halo-blur`** (0–1 px) | Softens the halo, preventing a harsh “ring” that can look cartoonish. |
+
+> **Rule of thumb for imagery:** *Always use a dark halo (`rgba(0,0,0,0.75)`) with a width of 1–2 px for icons ≤ 24 px, and 2–3 px for larger icons.* The halo should be **semi-transparent**; a solid black ring (`#000`) looks like a sticker and breaks the spatial connection between icon and feature.
+
+---
+
+## 5. If you must use a raster PNG (no SDF)
+
+1. **Add a 2-pixel outline** in the image editor (stroke = black, opacity ≈ 75 %).  
+2. **Add a subtle drop-shadow** that mimics a contact shadow (blur ≈ 2 px, offset ≈ 1 px, opacity ≈ 30 %).  
+3. **Export with extra transparent padding** (same as step 2.1).  
+
+Then add it as a normal image:
+
+```js
+map.loadImage('https://example.com/icons/park.png', (err, img) => {
+  if (err) throw err;
+  map.addImage('park-png', img);
+});
+
+map.addLayer({
+  id: 'park-points',
+  type: 'symbol',
+  source: 'park-source',
+  layout: {
+    'icon-image': 'park-png',
+    'icon-allow-overlap': true,
+    'icon-size': 0.8
+  }
+});
+```
+
+> **Caveat:** The halo is baked in, so you cannot change its colour or width at runtime. If you need a theme switch (e.g., dark-mode), you’ll have to load a second sprite set.
+
+---
+
+## 6. Extra visual tricks that help on busy imagery
+
+| Technique | How to implement | When to use |
+|-----------|------------------|-------------|
+| **Contact shadow (ellipse under the icon)** | Add a thin, semi-transparent ellipse (`rgba(0,0,0,0.2)`) to the SVG *behind* the main shape, centered at the bottom. | Gives the impression the icon sits on the ground rather than floating. |
+| **Gradient fill** | Inside the SVG, use a linear gradient that follows the typical hillshade direction (NW → SE). | Makes the icon look lit the same way as the terrain, improving figure-ground integration. |
+| **Dual-tone icons** (e.g., a bright fill + dark outline) | In the SVG, draw the shape twice: once with the bright colour, once with a thin dark stroke (`stroke-width: 2`). | Works even if you later switch to a raster sprite; the dark stroke is baked in. |
+| **Zoom-dependent colour** | Use an expression to lighten the halo at high zooms where the icon is larger: `[""interpolate"", [""linear""], [""zoom""], 10, ""rgba(0,0,0,0.75)"", 14, ""rgba(0,0,0,0.5)""]` | Reduces visual weight when the icon is big and the halo would dominate. |
+| **Icon-size scaling** | `icon-size` interpolated from 0.6 at zoom 10 to 1.2 at zoom 16. | Guarantees a minimum pixel size (≈ 12 px) so the halo remains visible. |
+
+---
+
+## 7. Layer ordering – keep your icons *under* basemap labels but *above* the imagery
+
+```js
+// 1️⃣ Find the first symbol layer in the base style (usually the label layer)
+const firstSymbolId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+
+// 2️⃣ Insert your point layer *before* that symbol layer
+map.addLayer(myPointLayer, firstSymbolId);
+```
+
+If you add the layer **after** the first symbol layer, your icons will cover the basemap’s place-names, which is almost always undesirable.
+
+---
+
+## 8. Accessibility checklist (WCAG 2.1 AA)
+
+| Requirement | How to satisfy it for icons |
+|-------------|-----------------------------|
+| **Contrast ≥ 4.5:1** (large icons count as “large text”) | The *combined* colour of `icon-color` + `icon-halo` must meet the ratio against the *average* background. The dark halo (`rgba(0,0,0,0.75)`) + bright amber (`#ff8800`) yields ≈ 7:1 on most natural backgrounds. Test with the **WebAIM Contrast Checker** using the *halo-plus-icon* colour. |
+| **Do not rely on colour alone** | The halo provides a *shape* cue; you can also add a subtle **icon-type** (e.g., a triangle for peaks, a square for POIs). |
+| **Minimum size** | Keep `icon-size` ≥ 0.6 at the lowest zoom where the icon appears (≈ 12 px). |
+| **Screen-reader support** | Provide a separate HTML list or ARIA-labelled table of the point features; MapLibre’s canvas is not directly readable. |
+
+---
+
+## 9. Quick “copy-paste” starter code
+
+```js
+// ---- 1. Load an SDF sprite -------------------------------------------------
+map.loadImage('https://mycdn.com/sprites/icons.png', (err, img) => {
+  if (err) throw err;
+  map.addImage('my-sdf-icon', img, { sdf: true });
+});
+
+// ---- 2. Add the point layer ------------------------------------------------
+map.addLayer({
+  id: 'custom-points',
+  type: 'symbol',
+  source: 'my-points',               // a GeoJSON source or vector tile source
+  layout: {
+    'icon-image': 'my-sdf-icon',
+    'icon-allow-overlap': true,
+    'icon-size': [
+      'interpolate', ['linear'], ['zoom'],
+      10, 0.6,
+      14, 1.0
+    ]
+  },
+  paint: {
+    // bright, saturated colour that is *rare* in aerial photos
+    'icon-color': '#ff8800',
+    // dark, semi-transparent halo that works on any background
+    'icon-halo-color': 'rgba(0,0,0,0.75)',
+    'icon-halo-width': 2,
+    'icon-halo-blur': 0.5
+  }
+}, firstSymbolId);   // insert before the first label layer
+```
+
+---
+
+## 10. Troubleshooting checklist
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| Icons still disappear on bright soil | Halo too thin or fully opaque | Increase `icon-halo-width` to 2–3 px and set `icon-halo-color` to **semi-transparent** (`rgba(0,0,0,0.75)`). |
+| Halo looks like a solid black ring | Halo opacity set to `#000` (no alpha) | Use `rgba(0,0,0,0.75)` instead of `#000`. |
+| Icons look “flat” on hills | No gradient / contact shadow | Add a subtle linear gradient and a bottom-center ellipse in the SVG. |
+| Icons cover city-name labels | Layer added after the first symbol layer | Insert the layer **before** the first symbol layer (`addLayer(..., firstSymbolId)`). |
+| Icons are blurry at high DPI screens | Sprite not generated with `pixelRatio` or missing `pixelRatio` option | When adding the image, pass `{ pixelRatio: window.devicePixelRatio || 1 }`. |
+| Dark-mode map still shows white icons | Icon colour not overridden by paint | Ensure `icon-color` is set in the **paint** object; otherwise the SVG’s original colour is used. |
+
+---
+
+### TL;DR
+
+1. **Convert your icons to SDF** (or bake a thin black outline into raster PNGs).  
+2. **Paint them with a bright, saturated `icon-color`** and a **dark, semi-transparent halo** (`rgba(0,0,0,0.75)`, width ≈ 2 px).  
+3. **Add a subtle contact shadow or gradient** inside the SVG for extra depth.  
+4. **Insert the layer before the first basemap label layer** so you don’t hide place-names.  
+5. **Test contrast** (icon + halo vs. typical imagery) and keep a minimum size of ~12 px.
+
+Follow those steps and your green, brown, or any other custom icons will stay visible over forests, fields, rooftops, water, and everything in between. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green disappears in the forest / brown disappears on the field” into **icons that stay readable on any satellite or aerial image**.  
+All the tricks are taken from the *MapLibre-Cartography* skill, so you can copy-paste the JSON snippets straight into your style.
+
+---
+
+## 1. Why the camouflage happens
+
+| What you see | Why it fails on imagery |
+|--------------|------------------------|
+| **Flat-filled PNG / SVG** (green, brown, etc.) | The icon’s hue is the same hue the photo already has.  Imagery is low-saturation, so the only visual channel you can fight with is **chroma** (saturation). A muted green or brown never wins against a green canopy or brown soil. |
+| **No edge treatment** | Without a halo or shadow the icon’s outline blends into the background, so the brain can’t separate figure from ground. |
+| **Raster icons** | Raster sprites have no `icon-halo-*` paint properties – the halo must be baked into the image, which is easy to forget. |
+
+The solution is to **add a high-contrast edge (halo) and/or a contact shadow** and, if possible, **use a saturated “anchor” colour** that the imagery rarely contains (amber, terracotta, teal).  
+
+---
+
+## 2. Use **SDF** (Signed-Distance-Field) sprites – the only way to get a dynamic halo in MapLibre
+
+### 2.1 Create an SDF sprite
+
+1. **Design the icon as a single-colour shape** (usually white on a transparent background).  
+2. Export it as **SVG** (or PNG) and **run it through a sprite generator that marks it as SDF** – e.g. the `mapbox-gl-sprite` CLI or the online tool <https://github.com/mapbox/spritezero>.  
+3. **Set `sdf: true` when you add it**:
+
+```js
+// Example: load an SVG at runtime and add it as an SDF sprite
+fetch('icons/amenity.svg')
+  .then(r => r.text())
+  .then(svg => {
+    const img = new Image();
+    const svgBlob = new Blob([svg], {type: 'image/svg+xml'});
+    img.src = URL.createObjectURL(svgBlob);
+    img.onload = () => {
+      map.addImage('amenity-sdf', img, { sdf: true, pixelRatio: 2 });
+    };
+  });
+```
+
+> **Tip:** Pad the SVG viewBox (e.g. `viewBox=""-4 -4 24 24""`) so the halo isn’t clipped at the edge.
+
+### 2.2 Paint the icon with a halo
+
+```json
+{
+  ""id"": ""amenity-points"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""source-layer"": ""amenities"",
+  ""layout"": {
+    ""icon-image"": ""amenity-sdf"",
+    ""icon-size"": [""interpolate"", [""linear""], [""zoom""], 10, 0.6, 14, 1.0],
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": false
+  },
+  ""paint"": {
+    // 1️⃣ Saturated “anchor” colour – amber works well on most imagery
+    ""icon-color"": ""#ff9500"",
+
+    // 2️⃣ Dark semi-transparent halo – the same halo you use for labels on imagery
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 1.2,          // pixels, adjust per zoom if needed
+    ""icon-halo-blur"": 0.5
+  }
+}
+```
+
+**Result:** The amber fill gives you chroma contrast, while the dark halo guarantees separation from *any* background (bright fields, dark forest, water, rooftops).
+
+---
+
+## 3. If you must keep raster (non-SDF) icons
+
+When you cannot switch to SDF (e.g. you have a complex multi-colour PNG), bake the halo/outline **into the image**:
+
+1. **Add a 2-pixel stroke** around the whole shape in a dark colour (`#000` at 75 % opacity).  
+2. **Add a subtle contact shadow** (a blurred ellipse under the base) so the icon looks anchored.  
+3. Export the PNG with enough padding (≥ 4 px) so the halo isn’t clipped.
+
+Then you can style it like a normal symbol:
+
+```json
+{
+  ""id"": ""poi-raster"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""layout"": {
+    ""icon-image"": ""poi-brown-png"",
+    ""icon-size"": 0.8,
+    ""icon-allow-overlap"": true
+  }
+}
+```
+
+> **Why the halo must be baked:** Raster sprites have no `icon-halo-*` paint properties, so the only way to get a halo is to draw it into the PNG/SVG itself.
+
+---
+
+## 4. Add a **contact shadow** (ground-anchor cue)
+
+A halo alone separates the edge, but a **contact shadow** tells the eye that the symbol sits on the terrain rather than floating. It works for both SDF and raster icons.
+
+### 4.1 Using a second “shadow” layer (recommended)
+
+```json
+{
+  ""id"": ""amenity-shadow"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""source-layer"": ""amenities"",
+  ""layout"": {
+    ""icon-image"": ""amenity-sdf"",
+    ""icon-size"": [""interpolate"", [""linear""], [""zoom""], 10, 0.6, 14, 1.0],
+    ""icon-allow-overlap"": true,
+    ""icon-translate"": [0, 2]               // shift down a couple of pixels
+  },
+  ""paint"": {
+    ""icon-color"": ""rgba(0,0,0,0.35)"",      // dark, semi-transparent
+    ""icon-halo-width"": 0,                 // no halo on the shadow
+    ""icon-opacity"": 0.6
+  }
+},
+{
+  ""id"": ""amenity-main"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""source-layer"": ""amenities"",
+  ""layout"": {
+    ""icon-image"": ""amenity-sdf"",
+    ""icon-size"": [""interpolate"", [""linear""], [""zoom""], 10, 0.6, 14, 1.0],
+    ""icon-allow-overlap"": true
+  },
+  ""paint"": {
+    ""icon-color"": ""#ff9500"",
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 1.2,
+    ""icon-halo-blur"": 0.5
+  }
+}
+```
+
+*The shadow layer is drawn **first** (lower in the `layers` array) so it appears underneath the main icon.*
+
+### 4.2 One-layer trick (if you want a single layer)
+
+If you keep the icon as an **SDF with an inner “core” and an outer “stroke”** you can simulate a shadow by using `icon-color` for the core and `icon-halo-color` for the stroke, then add a tiny `icon-halo-blur`. The halo will look like a soft edge rather than a true shadow, but it’s often enough for low-zoom maps.
+
+---
+
+## 5. Keep the **layer ordering** right
+
+| Order (bottom → top) | Reason |
+|----------------------|--------|
+| 1️⃣ `background` | base colour |
+| 2️⃣ raster **satellite imagery** (`type: raster`) | the photo |
+| 3️⃣ optional **hillshade** (transparent) | terrain shading |
+| 4️⃣ terrain-fill polygons (water, land, parks) | colour blocks |
+| 5️⃣ **road** line layers | reference network |
+| 6️⃣ **your data polygon/line layers** (if any) | thematic geometry |
+| 7️⃣ **basemap symbol layers** (labels, road-name symbols) | keep them on top of everything |
+| 8️⃣ **your point-icon layers** (with halo & shadow) | **above** the imagery but **below** the basemap labels (unless you need them to dominate) |
+| 9️⃣ optional **your own label layers** | if you need extra POI text |
+
+> **Injection pattern** – when you add a layer at runtime, use `addLayer(layer, firstSymbolId)` where `firstSymbolId` is the id of the first existing symbol layer. That guarantees your icons sit *under* the basemap labels.
+
+```js
+const firstSymbol = map.getStyle().layers.find(l => l.type === 'symbol').id;
+map.addLayer(iconLayerObject, firstSymbol);   // inserts just before the first label
+```
+
+---
+
+## 6. Fine-tune halo width & opacity per zoom (optional)
+
+If you notice the halo looks too “fat” at large zooms, interpolate it:
+
+```json
+""icon-halo-width"": [
+  ""interpolate"", [""linear""], [""zoom""],
+  10, 0.8,
+  14, 1.4,
+  18, 2.0
+],
+""icon-halo-color"": [
+  ""interpolate"", [""linear""], [""zoom""],
+  10, ""rgba(0,0,0,0.6)"",
+  14, ""rgba(0,0,0,0.75)"",
+  18, ""rgba(0,0,0,0.9)""
+]
+```
+
+---
+
+## 7. Accessibility check (WCAG)
+
+* Combine the **icon colour** and its **halo** to compute contrast against the *average* background.  
+* A dark halo `rgba(0,0,0,0.75)` with a bright amber fill (`#ff9500`) yields a contrast ratio > 7:1 on virtually any background, satisfying WCAG AA for large UI elements.  
+* If you use a **white icon** (e.g. for emergency markers), keep the halo **dark** and **wider** (`icon-halo-width: 2`) to meet the 4.5:1 requirement.
+
+You can test a few random screenshot patches with the WebAIM Contrast Checker; the combined colour (icon + halo) should always be ≥ 4.5:1.
+
+---
+
+## 8. Quick checklist – copy-paste into your project
+
+1. **Convert every point icon to an SDF sprite** (or bake halo into raster).  
+2. **Add a dark, semi-transparent halo** (`rgba(0,0,0,0.75)`) with `icon-halo-width` 1–1.5 px.  
+3. **Choose a saturated “anchor” colour** (amber `#ff9500`, teal `#00bfa5`, magenta `#e91e63`) – avoid greens/browns that match the imagery.  
+4. **Add a contact-shadow layer** (or a halo-blur) to anchor the icon to the ground.  
+5. **Insert the icon layer before the first symbol layer** (or after basemap labels if you need them on top).  
+6. **Test contrast** on a handful of random imagery tiles; adjust halo width/opacity if needed.  
+
+---
+
+### Minimal working example (full style fragment)
+
+```json
+{
+  ""version"": 8,
+  ""sources"": {
+    ""sat"": {
+      ""type"": ""raster"",
+      ""tiles"": [""https://my.tileserver.com/satellite/{z}/{x}/{y}.jpg""],
+      ""tileSize"": 256
+    },
+    ""pois"": {
+      ""type"": ""geojson"",
+      ""data"": ""data/pois.geojson""
+    }
+  },
+  ""layers"": [
+    { ""id"": ""bg"", ""type"": ""background"", ""paint"": { ""background-color"": ""#000"" } },
+    { ""id"": ""satellite"", ""type"": ""raster"", ""source"": ""sat"" },
+
+    /* ---- contact-shadow (drawn first) ---- */
+    {
+      ""id"": ""poi-shadow"",
+      ""type"": ""symbol"",
+      ""source"": ""pois"",
+      ""layout"": {
+        ""icon-image"": ""amenity-sdf"",
+        ""icon-size"": 0.8,
+        ""icon-allow-overlap"": true,
+        ""icon-translate"": [0, 2]
+      },
+      ""paint"": {
+        ""icon-color"": ""rgba(0,0,0,0.35)"",
+        ""icon-opacity"": 0.6,
+        ""icon-halo-width"": 0
+      }
+    },
+
+    /* ---- main icon (drawn on top of shadow) ---- */
+    {
+      ""id"": ""poi-main"",
+      ""type"": ""symbol"",
+      ""source"": ""pois"",
+      ""layout"": {
+        ""icon-image"": ""amenity-sdf"",
+        ""icon-size"": 0.8,
+        ""icon-allow-overlap"": true
+      },
+      ""paint"": {
+        ""icon-color"": ""#ff9500"",
+        ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+        ""icon-halo-width"": 1.2,
+        ""icon-halo-blur"": 0.5
+      }
+    },
+
+    /* ---- basemap labels (keep on top) ---- */
+    {
+      ""id"": ""place-labels"",
+      ""type"": ""symbol"",
+      ""source"": ""osm"",
+      ""source-layer"": ""place"",
+      ""layout"": { ""text-field"": ""{name}"", ""text-size"": 12 },
+      ""paint"": {
+        ""text-color"": ""#fff"",
+        ""text-halo-color"": ""rgba(0,0,0,0.75)"",
+        ""text-halo-width"": 1
+      }
+    }
+  ]
+}
+```
+
+Drop this into your MapLibre style, replace the source URLs, and you’ll see the amber icons **pop** over forests, fields, water, and rooftops, with a subtle dark halo and a tiny ground-shadow that keeps them anchored.
+
+---
+
+### TL;DR
+
+* **SDF sprite + dark semi-transparent halo** → works for any background.  
+* **Use a saturated “anchor” colour** (amber, teal, magenta) – avoid greens/browns.  
+* **Add a contact shadow** (second layer with a slight vertical offset) to give figure-ground depth.  
+* **Insert the icon layer before the first symbol layer** so you don’t hide basemap labels.  
+* **Check contrast** (halo + fill) → ≥ 4.5:1 for WCAG AA.
+
+That’s all you need to make your custom point icons reliably legible on satellite/aerial imagery. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green-and-brown icons disappear in the weeds” into “bright, readable symbols on any satellite or aerial image”.  
+All of the recommendations come from the **MapLibre-Cartography** skill – they work for MapLibre GL JS 1.x & 2.x and are safe for both SDF-based sprites **and** raster PNG/SVG icons.
+
+---
+
+## 1. The core idea – give every icon its own “halo/outline”
+
+| What you need | Why it works on imagery |
+|---------------|------------------------|
+| **SDF (signed-distance-field) sprite** | The shader can draw a *dynamic* halo (`icon-halo-color` / `icon-halo-width`) that sits **outside** the icon shape, no matter what colour the background is. |
+| **Dark, semi-transparent halo** (`rgba(0,0,0,0.75)`) | Dark halos contrast against bright crops, rooftops, snow, water, etc. The 0.75 opacity keeps the halo from looking like a solid black ring while still giving a 4.5:1 contrast when the icon colour is white or light. |
+| **Saturated “anchor” colour** (amber, terracotta, teal, bright cyan) | Chroma is the visual channel that most aerial photos lack. A saturated fill therefore *pops* even when the hue itself appears in the scene. |
+| **Optional contact-shadow ellipse** (a thin blurred ellipse under the icon) | Gives a sense of grounding and separates the icon from the photo’s texture, especially on flat, low-contrast terrain. |
+
+> **Bottom line:** *Never rely on the icon’s own hue alone.* Add a dark halo (or bake an outline) and pick a high-chroma fill.
+
+---
+
+## 2. Build an SDF sprite (the preferred, most flexible way)
+
+### 2.1. Create the SVG
+
+```svg
+<!-- my-icon.svg – keep a 4-pixel padding around the shape -->
+<svg viewBox=""0 0 64 64"" xmlns=""http://www.w3.org/2000/svg"">
+  <!-- optional contact shadow (blurred ellipse) -->
+  <ellipse cx=""32"" cy=""58"" rx=""12"" ry=""4""
+           fill=""rgba(0,0,0,0.25)"" filter=""url(#blur)""/>
+  <defs>
+    <filter id=""blur""><feGaussianBlur stdDeviation=""2""/></filter>
+  </defs>
+
+  <!-- the actual icon – use a single solid colour (white) -->
+  <path d=""M32 4 L44 28 L20 28 Z"" fill=""#fff""/>
+</svg>
+```
+
+*Key points*
+
+* **One solid colour (usually white)** – the halo will be added by MapLibre, not baked into the SVG.
+* **Padding** (4 px on each side) prevents the halo from being clipped.
+* **Contact-shadow** is optional but works well on imagery; it is baked into the sprite because the halo can’t create a drop-shadow.
+
+### 2.2. Load it as an SDF image
+
+```js
+// fetch the SVG, turn it into an ImageBitmap, then add it as an SDF sprite
+fetch('my-icon.svg')
+  .then(r => r.text())
+  .then(svg => {
+    const img = new Image();
+    const blob = new Blob([svg], {type: 'image/svg+xml'});
+    img.src = URL.createObjectURL(blob);
+    return img.decode().then(() => img);
+  })
+  .then(img => map.addImage('my-icon-sdf', img, { sdf: true, pixelRatio: 2 }));
+```
+
+> **Tip:** If you have many icons, bundle them into a single sprite sheet (see the `maplibre-sprites-icons` skill). The only requirement for halo support is that each icon you want a halo for is marked `sdf: true`.
+
+---
+
+## 3. Paint the icon layer
+
+```json
+{
+  ""id"": ""my-points"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points-source"",
+  ""layout"": {
+    ""icon-image"": ""my-icon-sdf"",
+    ""icon-size"": [""interpolate"", [""linear""], [""zoom""], 8, 0.6, 14, 1.2],
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": false
+  },
+  ""paint"": {
+    // 1️⃣ Saturated fill – pick a high-chroma hue
+    ""icon-color"": ""#ff9500"",               // bright amber (or #00bcd4, #ff4081, etc.)
+
+    // 2️⃣ Dark semi-transparent halo – works on any imagery
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 2,                  // 1–3 px works; 2 is a good default
+
+    // 3️⃣ Optional halo blur for a softer edge (helps on very busy scenes)
+    ""icon-halo-blur"": 0.5
+  }
+}
+```
+
+### Why each property matters
+
+| Property | Effect on imagery |
+|----------|-------------------|
+| `icon-color` | Gives the icon a vivid chroma that the photo lacks. |
+| `icon-halo-color` + `icon-halo-width` | Creates a dark outline that separates the icon from any background hue. |
+| `icon-halo-blur` | Softens the outline so it doesn’t look like a sticker; keep it ≤ 1 px. |
+| `icon-size` (zoom-dependent) | Guarantees a minimum visual size (≥ 10 px at low zoom) – essential for WCAG contrast and for the halo to be visible. |
+| `icon-allow-overlap: true` | Prevents the engine from dropping icons in dense clusters; the halo still protects readability. |
+
+---
+
+## 4. If you *must* use a raster PNG/JPEG icon (no SDF)
+
+1. **Bake the halo/outline into the image** – add a 2-3 px dark stroke around the shape in an image editor (Photoshop, Inkscape, etc.).  
+2. **Add a subtle contact-shadow** (a blurred ellipse underneath) as part of the PNG.  
+3. **Export with transparent padding** (≥ 4 px) so the halo isn’t clipped.  
+4. Load it normally (`map.addImage('my-png-icon', img, { sdf: false })`).  
+
+> **Caveat:** Because the halo is now part of the bitmap, you lose the ability to change its colour or width at runtime. If you need to theme icons dynamically, switch to SDF.
+
+---
+
+## 5. Layer ordering – keep icons *above* the imagery but *below* basemap labels
+
+```js
+// 1️⃣ Find the first symbol layer (usually the basemap’s place-labels)
+const firstSymbolId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+
+// 2️⃣ Insert your point layer just *before* that symbol layer
+map.addLayer(myPointLayerObject, firstSymbolId);
+```
+
+Result:  
+
+```
+background → raster imagery → hillshade (if any) → terrain fills → roads → … → **your icons** → basemap labels → (optional) your own label layers
+```
+
+If you place the icon layer **after** the basemap symbols, your icons will hide the labels – the opposite of what you want.
+
+---
+
+## 6. Accessibility check (WCAG 2.1 AA)
+
+1. **Combine icon colour + halo** to compute contrast against the *average* background.  
+   - White (`#fff`) on `rgba(0,0,0,0.75)` ≈ 12:1 contrast – safe.  
+   - Amber (`#ff9500`) on the same halo is even higher because the halo dominates the edge contrast.  
+2. **Minimum size** – keep the *visual* size (including halo) ≥ 10 px at the lowest zoom where the icon appears.  
+3. **Shape cue** – the halo itself is a shape cue; you don’t need to rely on colour alone.
+
+You can verify with the **WebAIM Contrast Checker** by entering the halo colour as the background and the icon colour as the foreground.
+
+---
+
+## 7. Quick “cheat-sheet” for common palettes
+
+| Desired semantic colour | Recommended saturated fill | Halo (fixed) |
+|------------------------|---------------------------|--------------|
+| **Park / forest**      | `#ffb300` (amber)         | `rgba(0,0,0,0.75)` |
+| **Water**              | `#00bcd4` (bright cyan)   | `rgba(0,0,0,0.75)` |
+| **Cultural POI**       | `#ff4081` (vivid pink)    | `rgba(0,0,0,0.75)` |
+| **Emergency / high-priority** | `#ff0000` (pure red) | `rgba(0,0,0,0.85)` (slightly thicker halo, `icon-halo-width: 3`) |
+| **Generic / neutral**  | `#ffffff` (white)         | `rgba(0,0,0,0.75)` |
+
+*Avoid* greens (`#4caf50`) and browns (`#795548`) unless you **add** a dark halo – they will blend with vegetation/soil in the imagery.
+
+---
+
+## 8. Full example – putting it all together
+
+```js
+// 1️⃣ Load the SDF sprite (once)
+fetch('icons.svg')
+  .then(r => r.text())
+  .then(svg => {
+    const img = new Image();
+    const blob = new Blob([svg], {type: 'image/svg+xml'});
+    img.src = URL.createObjectURL(blob);
+    return img.decode().then(() => img);
+  })
+  .then(img => map.addImage('park-sdf', img, {sdf: true}));
+
+// 2️⃣ Add a source (GeoJSON for demo)
+map.addSource('parks', {
+  type: 'geojson',
+  data: 'https://example.com/parks.geojson'
+});
+
+// 3️⃣ Insert the layer before the first basemap label
+const firstLabel = map.getStyle().layers.find(l => l.type === 'symbol').id;
+
+map.addLayer({
+  id: 'park-points',
+  type: 'symbol',
+  source: 'parks',
+  layout: {
+    'icon-image': 'park-sdf',
+    'icon-size': ['interpolate', ['linear'], ['zoom'], 8, 0.5, 14, 1.0],
+    'icon-allow-overlap': true
+  },
+  paint: {
+    'icon-color': '#ffb300',                     // bright amber
+    'icon-halo-color': 'rgba(0,0,0,0.75)',       // dark semi-transparent halo
+    'icon-halo-width': 2,
+    'icon-halo-blur': 0.4
+  }
+}, firstLabel);
+```
+
+Now every park marker stays visible whether it sits over a wheat field, a pine forest, a concrete roof, or a snow-covered hill.
+
+---
+
+## 9. Debugging checklist
+
+| Issue | Likely cause | Fix |
+|-------|--------------|-----|
+| Icon still disappears on bright soil | Halo too thin or fully opaque | Increase `icon-halo-width` to 2-3 px and set `rgba(0,0,0,0.75)` (not `#000`). |
+| Halo looks like a solid black ring | Halo opacity too high (`rgba(0,0,0,1)`) | Reduce opacity to 0.6-0.8. |
+| Icon looks “stuck” on top of the image (no grounding) | No contact-shadow / flat fill | Add a blurred ellipse under the shape in the SVG (see §2.1). |
+| Icons are hidden by basemap labels | Layer added after the first symbol layer | Insert before the first symbol layer (see §5). |
+| Icons are too small on low zoom | `icon-size` stops start too low | Ensure the smallest size is ≥ 0.5 × base (≈ 10 px visual). |
+| Color-blind users can’t differentiate icons | Relying on hue alone | Pair colour with distinct **shape** (different SVG paths) or a **different halo width**. |
+
+---
+
+## 10. TL;DR – one-line recipe
+
+> **Use an SDF sprite, give it a vivid chroma (`icon-color`), add a dark semi-transparent halo (`icon-halo-color: rgba(0,0,0,0.75)`, `icon-halo-width: 2`), optionally bake a contact-shadow, and insert the layer just before the first basemap symbol layer.**  
+
+That guarantees legibility on any satellite or aerial background while staying WCAG-AA compliant. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that follows the cartographic principles in the *maplibre-cartography* skill.  
+It turns “green-over-grass / brown-over-soil” icons that disappear on a satellite basemap into **high-contrast, figure-ground-stable symbols** that stay readable no matter what the photo shows.
+
+---
+
+## 1. Why the problem happens
+
+| What you see | Why it fails on imagery |
+|--------------|------------------------|
+| **Green icon** over a park or forest | The background already supplies the same hue and chroma → the icon’s edges blend into the foliage. |
+| **Brown icon** over bare earth or dry fields | Same hue, similar saturation → the icon’s shape is lost. |
+| **No halo / shadow** | A raster icon can only “fight” the background with its own colour. With a photographic background there is no single colour to match, so the icon must **create its own contrast** (halo, outline, drop-shadow, contact-shadow). |
+
+The fix is to **add a contrast layer that the background cannot copy** – a dark (or light) semi-transparent halo/outline, a thin edge, or a grounded shadow. The halo works for **SDF (signed-distance-field) sprites**; for ordinary PNG/SVG you must bake the halo/shadow into the image itself.
+
+---
+
+## 2. Choose the right sprite format
+
+| Option | When to use | How it helps |
+|--------|-------------|--------------|
+| **SDF sprite** (`addImage(...,{sdf:true})`) | You control the source icons (e.g. custom SVG → PNG → SDF) | Allows `icon-halo-color`, `icon-halo-width`, `icon-color` to be set in the style, so you can change colour and halo at runtime without re-creating the image. |
+| **Raster sprite** (plain PNG) | You only have a ready-made bitmap and cannot rebuild it | Must bake the halo/outline/shadow into the PNG (or create a second “halo” image and layer it). Less flexible. |
+
+> **Recommendation:** Convert your SVG icons to SDF. The MapLibre docs have a tiny helper (`svg2sdf`) or you can use the `mapbox-gl-sprite` CLI (it works with MapLibre). The result is a single-channel image where the distance from the edge is encoded – exactly what `icon-halo-*` expects.
+
+---
+
+## 3. Add a **dark semi-transparent halo** (the most reliable technique)
+
+```js
+// 1️⃣ Load the SVG, rasterise it, then add as an SDF image
+fetch('icons/park.svg')
+  .then(r => r.text())
+  .then(svg => {
+    const img = new Image();
+    img.onload = () => {
+      // Convert to canvas → ImageData → SDF (MapLibre does it automatically if sdf:true)
+      map.addImage('park-sdf', img, { sdf: true });
+    };
+    // Pad the viewBox a little so the halo isn’t clipped
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
+      `<svg viewBox=""-4 -4 28 28"" xmlns=""http://www.w3.org/2000/svg"">${svg}</svg>`
+    );
+  });
+```
+
+```json
+// 2️⃣ Style the point layer
+{
+  ""id"": ""park-points"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""source-layer"": ""parks"",
+  ""layout"": {
+    ""icon-image"": ""park-sdf"",
+    ""icon-size"": 0.9,
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": true
+  },
+  ""paint"": {
+    // 3️⃣ Choose a saturated fill that is *different* from typical vegetation
+    ""icon-color"": ""#ffb400"",               // amber – high chroma, not in most photos
+    // 4️⃣ Dark halo that works on any background
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 1.2,
+    // 5️⃣ Optional thin outline for extra punch (same as halo but a bit tighter)
+    ""icon-halo-blur"": 0.0
+  }
+}
+```
+
+### Why this works
+
+| Property | Effect on the image |
+|----------|--------------------|
+| `icon-color` (amber) | Gives the icon a **high-chroma, non-photographic hue** that the background rarely contains. |
+| `icon-halo-color` (dark, 75 % opacity) | Creates a **contrast ring** that the background cannot mimic because it is a *luminance* edge, not a hue. |
+| `icon-halo-width` (≈1 px) | Thick enough to be seen at 10 px icon size, thin enough not to look like a sticker. |
+| `icon-allow-overlap:true` | Prevents the engine from dropping icons in dense clusters – you already have a halo, so overlap is safe. |
+| `icon-ignore-placement:true` | If you want every POI to appear (e.g., emergency markers), ignore the collision-detection algorithm. |
+
+> **Tip:** If you have many icon colours (green, brown, blue, etc.) you can keep a **single SDF shape** and recolour it with `icon-color`. That way you only need one halo definition.
+
+---
+
+## 4. Add a **ground-contact shadow** (optional but looks great on aerial imagery)
+
+A halo protects the *edge* of the icon, but a **soft ellipse underneath** anchors the symbol to the terrain and prevents it from looking like a floating sticker.
+
+```json
+{
+  ""id"": ""park-points-shadow"",
+  ""type"": ""circle"",
+  ""source"": ""my-points"",
+  ""source-layer"": ""parks"",
+  ""layout"": {
+    ""circle-radius"": [""interpolate"", [""linear""], [""zoom""], 10, 6, 14, 10],
+    ""circle-pitch-alignment"": ""map"",
+    ""circle-translate"": [0, 2]   // shift a little down so the shadow sits under the icon
+  },
+  ""paint"": {
+    ""circle-color"": ""rgba(0,0,0,0.35)"",
+    ""circle-blur"": 0.8,
+    ""circle-opacity"": 0.6
+  }
+}
+```
+
+*Place this layer **below** the symbol layer* (order matters – see Section 6). The shadow is a simple blurred circle; you can also use a **gradient ellipse** if you want a more realistic contact-shadow shape.
+
+---
+
+## 5. Pick a **saturated “earth-tone” palette** for the icons themselves
+
+| Background type | Good icon hue (high chroma, low natural occurrence) |
+|-----------------|------------------------------------------------------|
+| Vegetation / forest | **Amber** `#ffb400`, **Terracotta** `#c75b39`, **Cobalt** `#0066ff` |
+| Bare soil / desert | **Cyan** `#00c5ff`, **Magenta** `#d600a1` |
+| Water / shoreline | **Lime** `#a4e100`, **Gold** `#ffd700` |
+
+*Why?* Aerial photos are **desaturated** (low chroma). A saturated hue stands out because the eye detects chroma contrast more reliably than luminance contrast when the background is busy.
+
+If you must keep the semantic colour (e.g., green for parks), **light-tint** the colour and rely on the halo for the main contrast:
+
+```json
+""icon-color"": ""#c8f5cc""   // light green tint
+```
+
+The halo does the heavy lifting.
+
+---
+
+## 6. Layer ordering – make sure the halo and shadow are drawn **under** the icon but **above** the imagery
+
+```
+1. background
+2. raster-imagery (satellite)
+3. hillshade (if any)
+4. terrain fills (land, water, parks)
+5. road / boundary lines
+6. **park-points-shadow**   ← circle layer (ground shadow)
+7. **park-points**          ← symbol layer (SDF icon + halo)
+8. basemap label symbols   ← keep labels on top of everything
+9. any custom label layers
+```
+
+In code:
+
+```js
+// Insert the shadow right before the icon layer
+map.addLayer(shadowLayer, 'park-points');   // adds before the icon
+map.addLayer(iconLayer,   'road-labels');   // puts icon under the basemap labels
+```
+
+If you are injecting data into a third-party style at runtime, use the **injection pattern** from the skill:
+
+```js
+const firstSymbolId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+map.addLayer(shadowLayer, firstSymbolId);   // under labels
+map.addLayer(iconLayer,   firstSymbolId);   // also under labels
+```
+
+---
+
+## 7. Accessibility check (WCAG)
+
+The **combined colour of text/icon + halo** must meet a 4.5:1 contrast ratio against *any* background. The dark halo (`rgba(0,0,0,0.75)`) against a white or bright background gives ~5:1; against a dark forest it gives >7:1. Use the WebAIM Contrast Checker with the **effective colour** (icon colour blended with halo) to verify.
+
+If you need a **high-contrast mode** (e.g., for users with low vision), you can switch the halo to a brighter white (`rgba(255,255,255,0.8)`) and the icon colour to black, but keep the halo semi-transparent so the spatial link to the feature is preserved.
+
+---
+
+## 8. Full example (minimal reproducible)
+
+```js
+// 0️⃣ Initialise the map with satellite imagery
+const map = new maplibregl.Map({
+  container: 'map',
+  style: {
+    version: 8,
+    sources: {
+      sat: {
+        type: 'raster',
+        tiles: ['https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png'],
+        tileSize: 256
+      },
+      parks: {
+        type: 'geojson',
+        data: 'data/parks.geojson'
+      }
+    },
+    layers: [
+      { id: 'background', type: 'background', paint: { 'background-color': '#000' } },
+      { id: 'satellite', type: 'raster', source: 'sat' },
+
+      // 1️⃣ Shadow (ground contact)
+      {
+        id: 'park-shadow',
+        type: 'circle',
+        source: 'parks',
+        layout: { 'circle-radius': 8, 'circle-translate': [0, 2] },
+        paint: {
+          'circle-color': 'rgba(0,0,0,0.35)',
+          'circle-blur': 0.8,
+          'circle-opacity': 0.6
+        }
+      },
+
+      // 2️⃣ Load SDF icon (run once after map load)
+      // (see fetch-SVG code above)
+
+      // 3️⃣ Icon with halo
+      {
+        id: 'park-icons',
+        type: 'symbol',
+        source: 'parks',
+        layout: {
+          'icon-image': 'park-sdf',
+          'icon-size': 0.9,
+          'icon-allow-overlap': true,
+          'icon-ignore-placement': true
+        },
+        paint: {
+          'icon-color': '#ffb400',                     // amber
+          'icon-halo-color': 'rgba(0,0,0,0.75)',       // dark halo
+          'icon-halo-width': 1.2,
+          'icon-halo-blur': 0
+        }
+      },
+
+      // 4️⃣ Basemap labels (example)
+      {
+        id: 'sat-labels',
+        type: 'symbol',
+        source: 'sat',
+        // ... label styling here ...
+      }
+    ]
+  },
+  center: [-122.44, 37.76],
+  zoom: 12
+});
+```
+
+---
+
+## 9. Quick checklist (copy-paste into your own docs)
+
+| ✅ | Action |
+|----|--------|
+| **Convert icons to SDF** (or bake halo into PNG) |
+| **Pick a high-chroma fill** (amber, terracotta, cyan, etc.) |
+| **Add `icon-halo-color: rgba(0,0,0,0.75)`** and `icon-halo-width: 1–1.5` |
+| **Add a thin ground-contact shadow** (circle layer) *optional* |
+| **Place shadow below icon, icon below any label layers** |
+| **Set `icon-allow-overlap:true`** (or `icon-ignore-placement:true` if you need every POI) |
+| **Run a contrast test** (WebAIM) on “icon colour + halo” |
+| **Test on several satellite scenes** (urban, forest, desert, water) |
+| **Provide an accessible alternative** (data table / description) |
+
+Follow these steps and your custom point symbols will stay **readable, anchored, and visually distinct** on any satellite or aerial imagery basemap. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green disappears in the forest / brown disappears on the dirt” into **icons that stay readable on any satellite or aerial image**.  
+All of the tricks come from the *MapLibre-Cartography* skill – halo, SDF sprites, contact-shadows, hue-selection, layer ordering and a few accessibility checks.
+
+---
+
+## 1. Choose the right *visual language* for an imagery basemap  
+
+| Problem | Why it happens | What works on imagery |
+|---------|----------------|-----------------------|
+| **Camouflage** – the icon’s fill hue is present in the photo (green = trees, brown = soil) | The photo supplies the *chromatic* component; you can’t “mask” it. | Use **high-chroma, non-environmental hues** (amber, terracotta, teal, magenta) *or* give the icon a **contrast edge** (halo, outline, shadow). |
+| **Flat fill** – a solid colour looks like a sticker | No depth cue, the eye treats it as a 2-D shape on a 2-D photo. | Add a **gradient or a contact-shadow** that mimics lighting (usually NW-illumination, 315°). |
+| **Small size** – the icon is too tiny to be distinguished from texture | Pixel-level noise overwhelms the shape. | Increase the icon’s **pixel padding** and/or **size** (or use `icon-allow-overlap:true` so you can make it a bit larger). |
+
+> **Rule of thumb for imagery:** *white or very light icons need a dark halo; dark icons need a light halo. The halo must be semi-transparent, otherwise you break the spatial link between label and feature.*
+
+---
+
+## 2. Convert your icons to **SDF (Signed-Distance-Field) sprites**
+
+Only SDF sprites can receive a halo or a color-swap at render time. If you are currently using raster PNGs, rebuild them as SDF:
+
+1. **Create an SVG** that contains only the *shape* (no fill colour).  
+   ```svg
+   <svg viewBox=""0 0 64 64"" xmlns=""http://www.w3.org/2000/svg"">
+     <path d=""M32 0 L64 64 H0 Z"" fill=""black""/>
+   </svg>
+   ```
+   *The fill colour is ignored – the distance field is generated from the alpha channel.*
+
+2. **Export to a 256 × 256 PNG** (or 512 × 512 for high-dpi) using a tool that writes an SDF image, e.g. **mapbox-gl-sdf** (npm) or **MapLibre-Sprite-Generator**.  
+   The resulting PNG will be a grayscale “distance map” where white = inside the shape, black = outside, and the gray ramp is the distance.
+
+3. **Load it with `sdf: true`**:
+
+   ```js
+   // fetch the PNG (or use a pre-built sprite sheet)
+   const img = new Image();
+   img.src = 'icons/marker-sdf.png';
+   img.onload = () => {
+     map.addImage('marker-sdf', img, { sdf: true });
+   };
+   ```
+
+   *If you already have a sprite sheet, just make sure the sprite was built from SDF sources.*
+
+---
+
+## 3. Add a **halo (outline)** – the single most effective legibility boost
+
+```json
+{
+  ""id"": ""custom-points"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""layout"": {
+    ""icon-image"": ""marker-sdf"",
+    ""icon-size"": 1.0,
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": true
+  },
+  ""paint"": {
+    // Base fill colour – pick a saturated, non-environment hue
+    ""icon-color"": ""#ff9500"",               // amber (good contrast on green & brown)
+    // Dark semi-transparent halo for imagery
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 2,                  // pixels, adjust per zoom
+    // Optional: a second, thinner halo for extra pop on very bright spots
+    ""icon-halo-blur"": 0.5
+  }
+}
+```
+
+### Halo tuning tips
+
+| Setting | When to adjust | Recommended range |
+|---------|----------------|-------------------|
+| `icon-halo-width` | Small icons (≤ 12 px) → keep thin; large icons → can be a bit thicker | 1 – 3 px |
+| `icon-halo-blur` | Very busy backgrounds (urban rooftops) → add a tiny blur to soften the edge | 0 – 1 |
+| `icon-halo-color` | Imagery → dark semi-transparent (`rgba(0,0,0,0.75)`) <br> Light vector basemap → light semi-transparent (`rgba(255,255,255,0.8)`) | – |
+
+> **Never use a fully opaque halo** (`rgba(0,0,0,1)`) unless you deliberately want a “sticker” look. The semi-transparent halo preserves the visual connection between the icon and the feature it marks.
+
+---
+
+## 4. Add a **contact-shadow** (ground-anchor) for 3-D feel
+
+A contact shadow is a soft, blurred ellipse placed *under* the icon. It works even on raster icons (because it’s a separate layer) and gives the impression that the symbol sits on the terrain rather than floating.
+
+```json
+{
+  ""id"": ""custom-points-shadow"",
+  ""type"": ""circle"",
+  ""source"": ""my-points"",
+  ""layout"": { ""visibility"": ""visible"" },
+  ""paint"": {
+    // A dark, very transparent circle that mimics a shadow
+    ""circle-radius"": [
+      ""interpolate"", [""linear""], [""zoom""],
+      10, 6,
+      16, 12
+    ],
+    ""circle-color"": ""rgba(0,0,0,0.35)"",
+    ""circle-blur"": 0.8,
+    // Offset the shadow a little toward the illumination direction (NW = -0.5,0.5)
+    ""circle-translate"": [-0.5, 0.5],
+    ""circle-translate-anchor"": ""map""
+  }
+}
+```
+
+*Place this layer **below** the symbol layer* (`addLayer(shadowLayer, 'custom-points')`). The shadow will automatically scale with zoom because we used an expression for `circle-radius`.
+
+---
+
+## 5. Pick a **saturated, non-environment hue** for the icon fill
+
+If you must keep the original green/brown semantics (e.g., green = park, brown = historic site), **tint** them toward a more chromatic version:
+
+| Original | Recommended “high-chroma” alternative |
+|----------|----------------------------------------|
+| `#4caf50` (leaf-green) | `#ffb300` (amber) – still “natural” but not in the vegetation spectrum |
+| `#8b4513` (saddle-brown) | `#d84315` (vivid terracotta) – stands out on soil and rock |
+
+You can keep the semantic colour *in the legend* and only use the high-chroma version for the on-map icon.
+
+```json
+""icon-color"": ""#ffb300""   // amber for “green” features
+```
+
+If you need to keep both colours, **apply a halo** to each; the halo will dominate the contrast, so the underlying hue matters less.
+
+---
+
+## 6. Use **gradient fills** inside the SDF icon (optional)
+
+If you want a richer look without extra layers, bake a **linear gradient** into the SVG before rasterising to SDF:
+
+```svg
+<svg viewBox=""0 0 64 64"" xmlns=""http://www.w3.org/2000/svg"">
+  <defs>
+    <linearGradient id=""grad"" x1=""0%"" y1=""0%"" x2=""0%"" y2=""100%"">
+      <stop offset=""0%"" style=""stop-color:#ffb300;stop-opacity:1""/>
+      <stop offset=""100%"" style=""stop-color:#ff8c00;stop-opacity:1""/>
+    </linearGradient>
+  </defs>
+  <path d=""M32 0 L64 64 H0 Z"" fill=""url(#grad)""/>
+</svg>
+```
+
+When exported as an SDF, the gradient is preserved because the distance field is generated from the *alpha* channel only; the colour is applied later by `icon-color`. To keep the gradient you must **disable colour-swap** (`icon-color` will be ignored) and instead bake the final colours into the PNG. This is fine for a *fixed* colour palette.
+
+---
+
+## 7. Layer ordering – keep icons **above** the imagery but **below** basemap labels (if you want them to stay readable)
+
+```js
+// 1. Add the satellite raster source (already in the style)
+map.addSource('satellite', { type: 'raster', url: '.../satellite/{z}/{x}/{y}.png', tileSize: 256 });
+
+// 2. Insert your shadow layer just above the raster (or hillshade if you have one)
+map.addLayer({
+  id: 'custom-points-shadow',
+  type: 'circle',
+  source: 'my-points',
+  // ... paint as above
+}, 'satellite');   // insert right after the raster
+
+// 3. Insert the icon layer *before* the first symbol layer (labels)
+const firstSymbolId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+map.addLayer({
+  id: 'custom-points',
+  type: 'symbol',
+  source: 'my-points',
+  // ... layout & paint as above
+}, firstSymbolId);
+```
+
+If you **do** want your icons to appear *on top* of all labels, simply add them **after** the last symbol layer. The default “injection pattern” (insert before the first symbol) is the safest for not covering existing text.
+
+---
+
+## 8. Accessibility sanity-check
+
+| Check | How to verify |
+|-------|----------------|
+| **Contrast** (text+halo vs. background) | Use the **WebAIM Contrast Checker** with the combined colour (`#ffffff` text + `rgba(0,0,0,0.75)` halo). The effective colour is roughly `#ffffff` on a dark 75 % overlay → contrast > 7:1 on most imagery. |
+| **Minimum size** | Keep `icon-size` ≥ 0.8 × base (≈ 12 px at zoom 12). Use `icon-allow-overlap:true` to avoid crowding. |
+| **Non-colour cues** | The halo + contact-shadow provide shape cues; you can also add a **different SVG outline** (e.g., a thin white stroke baked into the SVG) for users with colour-vision deficiency. |
+| **Screen-reader fallback** | Provide a hidden `<ul>` or a GeoJSON download that lists the point features with their names and coordinates. |
+
+---
+
+## 9. Full example – put it all together
+
+```js
+// 1️⃣ Load the SDF sprite (amber marker)
+fetch('icons/marker-amber-sdf.png')
+  .then(r => r.blob())
+  .then(blob => createImageBitmap(blob))
+  .then(img => {
+    map.addImage('marker-amber-sdf', img, { sdf: true });
+  });
+
+// 2️⃣ Add a source with your points (GeoJSON example)
+map.addSource('my-points', {
+  type: 'geojson',
+  data: 'data/points.geojson'
+});
+
+// 3️⃣ Shadow layer (contact-shadow)
+map.addLayer({
+  id: 'custom-points-shadow',
+  type: 'circle',
+  source: 'my-points',
+  paint: {
+    'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 6, 16, 12],
+    'circle-color': 'rgba(0,0,0,0.35)',
+    'circle-blur': 0.8,
+    'circle-translate': [-0.5, 0.5],
+    'circle-translate-anchor': 'map'
+  }
+}, 'satellite');   // insert right after raster imagery
+
+// 4️⃣ Icon layer (with halo)
+map.addLayer({
+  id: 'custom-points',
+  type: 'symbol',
+  source: 'my-points',
+  layout: {
+    'icon-image': 'marker-amber-sdf',
+    'icon-size': 1.0,
+    'icon-allow-overlap': true,
+    'icon-ignore-placement': true
+  },
+  paint: {
+    'icon-color': '#ffb300',               // amber fill
+    'icon-halo-color': 'rgba(0,0,0,0.75)', // dark semi-transparent halo
+    'icon-halo-width': 2,
+    'icon-halo-blur': 0.5
+  }
+}, firstSymbolId);   // insert before the first label layer
+```
+
+**Result:**  
+*Amber icons with a dark, semi-transparent halo and a subtle ground-shadow stay visible over green forests, brown fields, blue water, bright rooftops, and snow.*  
+
+---
+
+## 10. Quick-reference checklist
+
+| ✅ | Action |
+|----|--------|
+| **SDF sprite** | Build icons as distance-field PNGs (`sdf:true`). |
+| **High-chroma fill** | Use amber, terracotta, teal, magenta – avoid greens/browns that exist in the photo. |
+| **Dark halo** | `icon-halo-color: rgba(0,0,0,0.75)`, `icon-halo-width: 1-3`. |
+| **Contact-shadow** | Add a `circle` layer underneath the symbol with a blurred, offset dark ellipse. |
+| **Layer order** | Shadow → raster imagery → your icons → (optional) basemap labels. |
+| **Transparency** | Keep halo semi-transparent; avoid opaque white halos. |
+| **Size & overlap** | `icon-size` ≥ 12 px at low zoom, `icon-allow-overlap:true`. |
+| **Accessibility** | Verify combined halo+icon contrast (> 4.5:1), provide non-visual data list. |
+
+Follow these steps and your custom point icons will **remain legible on any satellite or aerial background**, no matter how green the forest or brown the soil gets. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green-over-trees / brown-over-soil” icons into **high-contrast, figure-ground-stable symbols** that stay readable on any satellite or aerial image.  
+All of the recommendations come from the *MapLibre-Cartography* skill (halo vs. background, SDF sprites, contact-shadows, colour choice, layer ordering, and accessibility).
+
+---
+
+## 1. Use an SDF sprite – the only way you can add a halo or outline in MapLibre
+
+| Why? | What you get |
+|------|--------------|
+| A normal raster sprite is just a bitmap – MapLibre can’t draw a halo around it. | An **SDF (Signed-Distance-Field)** sprite lets you paint `icon-color`, `icon-halo-color`, `icon-halo-width`, and even `icon-opacity` at render time. |
+| You can keep the same SVG source file and let MapLibre recolour it on the fly. | One SVG → one SDF image → any colour/halo you need without re-exporting many PNGs. |
+
+### How to create an SDF sprite
+
+1. **Export your SVG with a *single* solid-white shape** (the “mask”).  
+   * Do **not** bake any colour into the SVG – the colour will be supplied by the style.  
+   * Keep the viewBox tight but leave a **2-pixel padding** on all sides; the halo will be drawn in that padding.
+
+2. **Convert to an SDF PNG** (or directly to a PBF sprite) with a tool such as:
+   * `mapbox-gl-stylus` → `generate-sprite` (supports `--sdf` flag)  
+   * `@mapbox/sprite-packer` (npm) – set `sdf: true` for each image.  
+   * **Tip:** If you already have a sprite sheet, you can add a second “halo” version of the same icon (same id) with `sdf: true` – MapLibre will treat it as SDF.
+
+3. **Load the sprite at runtime** (if you need to add icons dynamically) :
+
+```js
+// Example: load an SVG, rasterise, then add as SDF
+fetch('icons/park.svg')
+  .then(r => r.text())
+  .then(svg => {
+    const img = new Image();
+    img.onload = () => {
+      map.addImage('park-sdf', img, { sdf: true, pixelRatio: 2 });
+    };
+    const blob = new Blob([svg], { type: 'image/svg+xml' });
+    img.src = URL.createObjectURL(blob);
+  });
+```
+
+---
+
+## 2. Choose a **saturated “anchor” colour** that the imagery rarely contains
+
+*Imagery is low-saturation, so the strongest visual dimension you can exploit is **chroma** (colour intensity).*
+
+| Good anchor colours (hex) | Why they work |
+|---------------------------|---------------|
+| `#ff8c00` (amber) | Bright, warm, not common in vegetation or soil. |
+| `#e67300` (terracotta) | Earthy but still high chroma; stands out on both green and brown. |
+| `#ff4d4d` (vivid red) – only for emergency / priority symbols | Very high contrast, but use sparingly. |
+| `#00bfff` (bright cyan) – for water-related POIs | Contrasts with both foliage and soil. |
+
+**Do not** use the same hue as the background (e.g., green for parks, brown for farmland). Keep the hue *outside* the typical palette of the imagery.
+
+---
+
+## 3. Add a **dark semi-transparent halo** (the “figure-ground ring”)
+
+A halo works exactly like a label halo: it separates the icon from any background hue, regardless of what the background is.
+
+```json
+{
+  ""id"": ""poi-icons"",
+  ""type"": ""symbol"",
+  ""source"": ""my-poi"",
+  ""layout"": {
+    ""icon-image"": [""case"",
+      [""=="", [""get"", ""type""], ""park""], ""park-sdf"",
+      [""=="", [""get"", ""type""], ""farm""], ""farm-sdf"",
+      ""default-sdf""
+    ],
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": true,
+    ""icon-size"": 0.9
+  },
+  ""paint"": {
+    // 1️⃣ Base colour (saturated anchor)
+    ""icon-color"": [
+      ""match"", [""get"", ""type""],
+      ""park"", ""#ff8c00"",
+      ""farm"", ""#e67300"",
+      ""#ff8c00""   // fallback
+    ],
+
+    // 2️⃣ Dark halo – works for *any* background
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 2,          // pixels (adjust per zoom)
+    ""icon-halo-blur"": 0.5
+  }
+}
+```
+
+**Tips**
+
+* **Halo width**: 1.5–2 px for 12-pt icons, 2–3 px for larger icons. Too wide looks “sticker-like”; too thin fails on bright soil.
+* **Halo blur**: 0–0.5 px softens the edge and reduces the “hard ring” effect.
+* **Transparency** (`rgba(0,0,0,0.75)`) keeps the spatial connection between icon and feature; a solid black halo would look like a separate sticker.
+
+---
+
+## 4. Give the icon a **contact shadow** (ground-anchor cue)
+
+A halo alone separates colour, but a **contact shadow** tells the eye that the symbol sits *on* the terrain rather than floating.
+
+### Option A – Use an SDF sprite that already contains a shadow
+
+When you generate the SDF PNG, add a **blurred ellipse** underneath the icon (the same colour as the halo, but 30 % opacity). The shadow will be part of the SDF image and will move with the icon automatically.
+
+### Option B – Add a separate “shadow” layer
+
+If you prefer to keep the icon clean and add the shadow via style:
+
+```json
+{
+  ""id"": ""poi-shadow"",
+  ""type"": ""symbol"",
+  ""source"": ""my-poi"",
+  ""layout"": {
+    ""icon-image"": ""circle-sdf"",   // a simple white circle SDF
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": true,
+    ""icon-size"": 0.9
+  },
+  ""paint"": {
+    ""icon-color"": ""rgba(0,0,0,0.3)"",
+    ""icon-halo-color"": ""rgba(0,0,0,0)"",
+    ""icon-translate"": [0, 4],      // push the shadow down a few pixels
+    ""icon-translate-anchor"": ""map""
+  }
+}
+```
+
+Place the **shadow layer directly below** the icon layer (order matters – see Section 6). The shadow should be **dark, semi-transparent, and slightly offset** (2-4 px) in the same direction as the hillshade illumination (commonly NW → 315°). If you have a hillshade layer, match its `hillshade-illumination-direction` so the shadow feels natural.
+
+---
+
+## 5. Adjust **icon size & halo width by zoom** (keep hierarchy)
+
+Icons that are too small at low zoom will lose the halo’s benefit. Use an `interpolate` expression:
+
+```json
+""icon-size"": [
+  ""interpolate"", [""linear""], [""zoom""],
+  5, 0.6,
+  10, 0.9,
+  14, 1.2
+],
+""icon-halo-width"": [
+  ""interpolate"", [""linear""], [""zoom""],
+  5, 1,
+  10, 2,
+  14, 3
+]
+```
+
+Higher zoom → larger icons + thicker halo → better legibility.
+
+---
+
+## 6. **Layer ordering** – make sure the halo and shadow are drawn *under* the icon but *above* the imagery
+
+```
+1. background
+2. raster-imagery (satellite)
+3. hillshade (optional)
+4. terrain-fill (land, water, parks)
+5. road / line layers
+6. **poi-shadow**          ← contact-shadow layer
+7. **poi-icons**           ← main icon layer (with halo)
+8. basemap symbol layers (labels, road-labels)
+9. any custom label layers you add later
+```
+
+If you inject your POI source at runtime, use the **“insert before first symbol layer”** pattern:
+
+```js
+const firstSymbolId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+map.addLayer(poiShadowLayer, firstSymbolId);
+map.addLayer(poiIconLayer, firstSymbolId);   // adds both just under labels
+```
+
+---
+
+## 7. Test contrast & accessibility
+
+1. **Visual test** – pan/zoom across a variety of imagery (urban, forest, desert, water). The icon should never disappear.
+2. **Contrast check** – treat the *combined* icon+halo as a “text” element. Use the WebAIM Contrast Checker with the halo colour (`rgba(0,0,0,0.75)`) as the background and the icon colour as the foreground. The resulting contrast ratio should be **≥ 4.5:1** for normal-size icons (≥ 3:1 for large icons).  
+   *Because the halo is dark, any saturated anchor colour will meet WCAG AA automatically.*
+3. **Screen-reader fallback** – expose the POI data as a hidden HTML list or ARIA-labelled table so users who cannot see the canvas still get the information.
+
+---
+
+## 8. Full example style snippet (ready to copy)
+
+```json
+{
+  ""version"": 8,
+  ""sources"": {
+    ""satellite"": {
+      ""type"": ""raster"",
+      ""url"": ""mapbox://mapbox.satellite"",
+      ""tileSize"": 256
+    },
+    ""my-poi"": {
+      ""type"": ""geojson"",
+      ""data"": ""data/poi.geojson""
+    }
+  },
+  ""layers"": [
+    { ""id"": ""background"", ""type"": ""background"", ""paint"": { ""background-color"": ""#000"" } },
+
+    { ""id"": ""satellite"", ""type"": ""raster"", ""source"": ""satellite"" },
+
+    // optional hillshade
+    // { ""id"": ""hillshade"", ""type"": ""hillshade"", ""source"": ""terrain"", ... },
+
+    // ---- POI SHADOW (contact shadow) ----
+    {
+      ""id"": ""poi-shadow"",
+      ""type"": ""symbol"",
+      ""source"": ""my-poi"",
+      ""layout"": {
+        ""icon-image"": ""circle-sdf"",
+        ""icon-allow-overlap"": true,
+        ""icon-ignore-placement"": true,
+        ""icon-size"": [
+          ""interpolate"", [""linear""], [""zoom""],
+          5, 0.6,
+          10, 0.9,
+          14, 1.2
+        ]
+      },
+      ""paint"": {
+        ""icon-color"": ""rgba(0,0,0,0.3)"",
+        ""icon-translate"": [0, 4],
+        ""icon-translate-anchor"": ""map""
+      }
+    },
+
+    // ---- POI ICONS (with halo) ----
+    {
+      ""id"": ""poi-icons"",
+      ""type"": ""symbol"",
+      ""source"": ""my-poi"",
+      ""layout"": {
+        ""icon-image"": [
+          ""match"", [""get"", ""type""],
+          ""park"", ""park-sdf"",
+          ""farm"", ""farm-sdf"",
+          ""default-sdf""
+        ],
+        ""icon-allow-overlap"": true,
+        ""icon-ignore-placement"": true,
+        ""icon-size"": [
+          ""interpolate"", [""linear""], [""zoom""],
+          5, 0.6,
+          10, 0.9,
+          14, 1.2
+        ]
+      },
+      ""paint"": {
+        ""icon-color"": [
+          ""match"", [""get"", ""type""],
+          ""park"", ""#ff8c00"",
+          ""farm"", ""#e67300"",
+          ""#ff8c00""
+        ],
+        ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+        ""icon-halo-width"": [
+          ""interpolate"", [""linear""], [""zoom""],
+          5, 1,
+          10, 2,
+          14, 3
+        ],
+        ""icon-halo-blur"": 0.5
+      }
+    },
+
+    // ---- Basemap labels (example) ----
+    // ... existing symbol layers from the basemap style ...
+
+    // ---- Your custom label layer (if any) ----
+    // { ""id"": ""my-labels"", ""type"": ""symbol"", ... }
+  ]
+}
+```
+
+---
+
+## 9. Quick checklist (copy-paste into your dev notes)
+
+- [ ] Convert every point icon to **SDF** (white mask + 2 px padding).  
+- [ ] Pick a **high-chroma anchor colour** (`#ff8c00`, `#e67300`, etc.).  
+- [ ] Add **`icon-halo-color: rgba(0,0,0,0.75)`** and a **halo width** of 1.5-3 px (zoom-dependent).  
+- [ ] Add a **contact shadow** (either baked into the SDF or a separate `circle-sdf` layer with `icon-translate`).  
+- [ ] Set **`icon-allow-overlap: true`** (or `icon-ignore-placement`) for dense POI sets.  
+- [ ] Interpolate **icon size** and **halo width** by zoom to keep hierarchy.  
+- [ ] Insert the POI layers **just before the first symbol layer** (or follow the canonical order).  
+- [ ] Run a **contrast check** (halo + icon colour) → ≥ 4.5:1.  
+- [ ] Provide an **ARIA-accessible data list** for screen-reader users.
+
+Follow these steps and your custom icons will stay **visible, legible, and aesthetically integrated** on any satellite or aerial basemap, no matter whether they sit over bright fields, dark forests, water, or urban rooftops. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that follows the *MapLibre-Cartography* guidelines for making point symbols readable on any satellite / aerial imagery (NAIP, Sentinel-2, Google-Sat, etc.).  
+It covers the three levers you can control in MapLibre GL JS:
+
+| What you control | How it helps against “camouflage” | How to implement it in MapLibre |
+|------------------|-----------------------------------|---------------------------------|
+| **Hue / chroma** (choose a saturated, “earth-tone” colour) | Imagery is usually low-saturation; a vivid amber, terracotta, teal or magenta stands out regardless of the background hue. | Use an **SDF sprite** (see the “SDF & halo” section) and set `icon-color` to a high-chroma value (`#ff8800`, `#d94e2a`, `#00bcd4`, …). |
+| **Outline / halo** (adds a contrasting edge) | A halo works like a “stroke” that separates the icon from whatever colour lies behind it. On imagery you need a **dark semi-transparent halo** that works on bright fields, dark forests, water, roofs, etc. | For SDF icons: `icon-halo-color: ""rgba(0,0,0,0.75)""`, `icon-halo-width: 1.5`. For raster icons: bake the halo into the PNG/SVG itself (see “baking a halo”). |
+| **Shadow / contact-shadow** (gives a 3-D anchor) | A subtle shadow under the icon tells the eye that the symbol sits on the ground, not floating in the sky, which improves figure-ground separation. | Add a **blurred ellipse** under the icon in the SVG (or a separate “shadow” layer in the style). Use `icon-translate` to offset it a few pixels down, or add a second symbol layer that draws the shadow with a larger `icon-size` and a dark, semi-transparent `icon-color`. |
+
+Below you’ll find the **complete workflow** – from preparing the sprite to wiring the style – plus a ready-to-copy JSON snippet.
+
+---
+
+## 1️⃣ Prepare the sprite as an **SDF** (Signed Distance Field)
+
+> **Why SDF?**  
+> Only SDF images expose the `icon-halo-*` paint properties. A normal PNG/SVG raster cannot be given a halo at render time.
+
+### 1.1 Create the SVG
+
+```svg
+<!-- example-icon.svg – a simple pin shape -->
+<svg viewBox=""0 0 64 64"" xmlns=""http://www.w3.org/2000/svg"">
+  <!-- Transparent padding (12 px) so the halo isn’t clipped -->
+  <g transform=""translate(12,12)"">
+    <!-- The shape that will be recoloured by `icon-color` -->
+    <path d=""M20 0 C30 0 40 10 40 20 C40 35 20 60 20 60 C20 60 0 35 0 20 C0 10 10 0 20 0 Z""
+          fill=""white""/>
+    <!-- Optional inner detail (kept white) -->
+    <circle cx=""20"" cy=""20"" r=""8"" fill=""white""/>
+  </g>
+</svg>
+```
+
+*Key points*
+
+* **Padding** – add at least `8–12 px` around the graphic so the halo can expand without being cut off.
+* **White fill** – the shape must be pure white (`#ffffff`). MapLibre will recolour it with `icon-color`.
+* **No embedded stroke** – the halo will be drawn by MapLibre, not baked into the SVG.
+
+### 1.2 Convert to an SDF sprite
+
+You can use the **`@mapbox/sprite-packer`** CLI (works for MapLibre as well) or the online tool **SpriteZero**.
+
+```bash
+npx @mapbox/sprite-packer \
+  --input ./icons \
+  --output ./sprite \
+  --format png \
+  --sdf   # <-- this flag makes the sprite SDF
+```
+
+The command creates two files:
+
+* `sprite.png` – the raster sprite sheet (with SDF encoding)
+* `sprite.json` – the index that maps icon IDs to coordinates
+
+Upload both files to a location reachable by the browser (e.g. `/assets/sprite/`).
+
+---
+
+## 2️⃣ Add the sprite to the map
+
+```js
+const map = new maplibregl.Map({
+  container: 'map',
+  style: {
+    version: 8,
+    sources: {
+      // your raster-imagery source (satellite)
+      sat: {
+        type: 'raster',
+        url: 'https://my.cdn.com/tiles/satellite/{z}/{x}/{y}.png',
+        tileSize: 256
+      }
+    },
+    layers: [
+      { id: 'sat', type: 'raster', source: 'sat' }
+      // …your other layers will be inserted later
+    ],
+    // point to the sprite we just built
+    sprite: 'https://my.cdn.com/assets/sprite/sprite'
+  },
+  center: [-122.44, 37.76],
+  zoom: 12
+});
+```
+
+> **Tip:** If you already have a style JSON (e.g. a MapLibre basemap), just add the `sprite` property to it.
+
+---
+
+## 3️⃣ Add the **icon layer** with halo & shadow
+
+```js
+// 1️⃣ Insert the data source (GeoJSON, vector tiles, etc.)
+map.addSource('my-points', {
+  type: 'geojson',
+  data: 'https://my.cdn.com/data/points.geojson'
+});
+
+// 2️⃣ Add a *shadow* layer (optional but highly recommended)
+map.addLayer({
+  id: 'point-shadow',
+  type: 'symbol',
+  source: 'my-points',
+  layout: {
+    'icon-image': 'example-icon',   // same ID as in sprite.json
+    'icon-size': 1.0,
+    'icon-allow-overlap': true,
+    'icon-ignore-placement': true,
+    // push the shadow a few pixels down so it looks like a contact shadow
+    'icon-translate': [0, 4],
+    'icon-translate-anchor': 'map'
+  },
+  paint: {
+    // dark, semi-transparent, slightly larger than the real icon
+    'icon-color': 'rgba(0,0,0,0.45)',
+    'icon-halo-color': 'rgba(0,0,0,0.0)', // no halo on the shadow
+    'icon-size': 1.12   // 12 % larger than the foreground icon
+  }
+}, 'sat'); // insert right above the raster imagery
+
+// 3️⃣ Add the *foreground* icon layer (the one that gets recoloured)
+map.addLayer({
+  id: 'my-points',
+  type: 'symbol',
+  source: 'my-points',
+  layout: {
+    'icon-image': 'example-icon',
+    'icon-size': 1.0,
+    'icon-allow-overlap': true,
+    'icon-ignore-placement': true
+  },
+  paint: {
+    // ---- CHROMA ----
+    // Pick a saturated, earth-tone colour that is not present in most imagery.
+    // Example: bright amber for “hazard”, terracotta for “construction”, teal for “water-related”.
+    'icon-color': '#ff8800',          // <-- change per feature class if you like
+
+    // ---- HALO (the most important legibility tool) ----
+    'icon-halo-color': 'rgba(0,0,0,0.75)', // dark, 75 % opaque
+    'icon-halo-width': 1.5,                // 1-2 px works well on 256-px tiles
+    'icon-halo-blur': 0.5,                 // softens the edge a little
+
+    // ---- OPTIONAL: make the icon a little bolder at high zooms ----
+    'icon-opacity': [
+      'interpolate', ['linear'], ['zoom'],
+      10, 0.9,
+      14, 1.0
+    ]
+  }
+}, 'sat'); // same insertion point – just above the raster layer
+```
+
+### What each property does
+
+| Property | Effect on readability |
+|----------|------------------------|
+| **`icon-color`** (high-chroma) | Gives the icon a hue that the low-saturation imagery does not contain. |
+| **`icon-halo-color`** (`rgba(0,0,0,0.75)`) | Dark semi-transparent outline that separates the icon from bright or dark backgrounds alike. |
+| **`icon-halo-width`** (`1.5`) | Thick enough to be seen at 10 px icon size, thin enough not to look like a sticker. |
+| **`icon-halo-blur`** (`0.5`) | Softens the halo edge, preventing a harsh “ring” that can look cartoonish. |
+| **Shadow layer** | Adds a contact-shadow ellipse that anchors the symbol to the ground, improving figure-ground perception. |
+| **`icon-allow-overlap: true`** | Prevents MapLibre from hiding icons when they collide; you control density with data-side clustering or `icon-optional: true`. |
+| **`icon-ignore-placement: true`** | Guarantees the halo and shadow are drawn even if the icon itself is culled for collision (useful for dense point clouds). |
+
+---
+
+## 4️⃣ If you **must use raster PNG icons** (e.g. a logo with many colours)
+
+1. **Bake a halo into the PNG** – add a 2-pixel dark outline around the whole shape in an image editor (Photoshop, GIMP, Inkscape).  
+2. **Add a contact-shadow** as a separate semi-transparent ellipse underneath the icon (same technique as the SVG shadow).  
+3. **Export with transparent padding** (≥ 12 px) so the halo isn’t clipped.  
+4. **Add the PNG to the sprite** (no `sdf: true` flag needed).  
+5. **Skip `icon-halo-*` properties** – they have no effect on raster images.
+
+> **Why the extra work?**  
+> A baked halo is static; it cannot adapt to different zoom levels or colour-blind palettes. The SDF approach lets you change the halo colour, width, and opacity *once* in the style, which is far more flexible and accessible.
+
+---
+
+## 5️⃣ Fine-tuning per-zoom (optional but recommended)
+
+Imagery gets “busier” at higher zooms (more detail, more colour variation). You can make the halo a little thicker when the map is zoomed out, then shrink it as you zoom in:
+
+```js
+'icon-halo-width': [
+  'interpolate', ['linear'], ['zoom'],
+  8, 2.2,   // low zoom – thick halo
+  12, 1.5,  // medium zoom
+  16, 0.9   // high zoom – thin halo
+]
+```
+
+Similarly, you can lighten the `icon-color` at high zooms if you want the icon to blend more with the map at close range.
+
+---
+
+## 6️⃣ Layer ordering checklist (so your icons never hide basemap labels)
+
+| Order (bottom → top) | Reason |
+|----------------------|--------|
+| `background` | base colour |
+| raster **satellite** layer | imagery |
+| **hillshade** (if you have one) | sits directly above imagery |
+| terrain-fill polygons (land, water, parks) | vector landcover |
+| **road / line layers** | roads, boundaries |
+| **your data polygon / line layers** | thematic fills |
+| **basemap symbol layers** (labels, road-name symbols) | keep them on top of everything else |
+| **point-shadow layer** (optional) | sits *just* above the raster but *below* the foreground icon |
+| **foreground icon layer** (`my-points`) | draws the coloured icon with halo |
+| **your custom label layer** (if you have POI text) | usually above the icon so the text is readable |
+
+If you inject a new layer at runtime, **insert it before the first symbol layer**:
+
+```js
+const firstSymbolId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+map.addLayer(yourLayerConfig, firstSymbolId); // inserts underneath all basemap labels
+```
+
+---
+
+## 7️⃣ Accessibility sanity-check
+
+1. **Contrast** – The combination *icon-color + halo* should meet WCAG 2.1 AA (≥ 4.5:1) against the *average* background.  
+   - Use the **WebAIM Contrast Checker** with the *foreground colour* set to the halo colour (`rgba(0,0,0,0.75)`) and the *background* set to the icon colour (`#ff8800`). The resulting contrast is ~ 7:1, which is safe.  
+2. **Colour-blind friendliness** – Choose a hue that is distinguishable for deuteranopia/protanopia (e.g., amber or teal). Avoid red-green combos for critical symbols.  
+3. **Size** – Keep `icon-size` ≥ 0.8 × the default (≈ 10 px at zoom 12) so the halo is still visible.  
+4. **Alternative text** – If you need screen-reader support, expose the point data via a hidden HTML table or ARIA-labelled list that mirrors the GeoJSON features.
+
+---
+
+## 8️⃣ Quick-copy “starter style” (JSON fragment)
+
+Paste this into the `layers` array of any MapLibre style that already has a raster satellite source called `sat`:
+
+```json
+{
+  ""id"": ""point-shadow"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""layout"": {
+    ""icon-image"": ""example-icon"",
+    ""icon-size"": 1,
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": true,
+    ""icon-translate"": [0, 4],
+    ""icon-translate-anchor"": ""map""
+  },
+  ""paint"": {
+    ""icon-color"": ""rgba(0,0,0,0.45)"",
+    ""icon-size"": 1.12
+  }
+},
+{
+  ""id"": ""my-points"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""layout"": {
+    ""icon-image"": ""example-icon"",
+    ""icon-size"": 1,
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": true
+  },
+  ""paint"": {
+    ""icon-color"": ""#ff8800"",
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": [
+      ""interpolate"", [""linear""], [""zoom""],
+      8, 2.2,
+      12, 1.5,
+      16, 0.9
+    ],
+    ""icon-halo-blur"": 0.5
+  }
+}
+```
+
+*Replace*:
+
+* `""example-icon""` → the ID you gave the icon in `sprite.json`.
+* `""#ff8800""` → any saturated colour that matches your thematic palette.
+* Adjust `icon-size` and `icon-translate` to fit the visual weight you want.
+
+---
+
+## 🎯 TL;DR – What you need to do
+
+1. **Make the icon an SDF sprite** (white shape, transparent padding).  
+2. **Recolour it with a high-chroma hue** (`icon-color`).  
+3. **Add a dark semi-transparent halo** (`icon-halo-color: rgba(0,0,0,0.75)`, `icon-halo-width: 1–2`).  
+4. **Optionally add a contact-shadow** (a second symbol layer with a blurred dark ellipse).  
+5. **Insert the layers just above the raster imagery and below any basemap label layers**.  
+6. **Check contrast** (halo + icon vs. typical imagery) and adjust width/opacity per zoom if needed.  
+
+Follow those steps and your green, brown, or any other custom icons will stay visible over forests, fields, rooftops, water, and bare soil alike. Happy mapping! 🚀",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green disappears in the forest / brown disappears on the field” into **icons that pop on any satellite or aerial image**.  
+All of the tricks are taken from the *MapLibre-Cartography* skill, so you can copy-paste the JSON snippets straight into your style.
+
+---
+
+## 1️⃣  Use **SDF (Signed-Distance-Field) sprites** – the only way you can add a halo or an outline in the style layer itself.
+
+| Why SDF? | What you get |
+|----------|--------------|
+| The raster image is just a bitmap → you cannot change its edge colour or add a halo at render time. | An SDF sprite is a greyscale “distance map”. MapLibre can colour the interior, colour the exterior (halo), and even add a stroke, all from the style. |
+
+### How to create an SDF sprite
+
+1. **Design the icon in a vector editor (SVG).**  
+   * Keep the shape inside a square viewBox (e.g. `0 0 64 64`).  
+   * Add a **1-pixel transparent padding** around the shape – this is where the halo will be drawn.  
+   * Do **not** bake any colour or shadow into the SVG; you’ll supply those in the style.
+
+2. **Convert to an SDF PNG** – there are a few easy ways:
+
+   * **Node script** (recommended for a build pipeline) – `@mapbox/sprite-packer` or `mapbox-gl-sprite` can output SDF PNGs.  
+   * **Online tool** – search “SDF sprite generator”.  
+   * **MapLibre CLI** – `maplibre-gl-sprite generate --sdf my-icons.svg my-sprite@2x.png my-sprite.json`.
+
+3. **Host the sprite** (or embed it in a data-URL) and point your style’s `sprite` property at it.
+
+```json
+{
+  ""sprite"": ""https://example.com/sprites/my-icons""
+}
+```
+
+---
+
+## 2️⃣  Add a **dark semi-transparent halo** (the “figure-ground” trick for imagery).
+
+> **Rule of thumb for satellite/aerial basemaps** – *white text + dark halo* works everywhere. The same principle applies to icons: a **dark halo** separates the icon colour from the photo background.
+
+```json
+{
+  ""id"": ""my-point-icons"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""layout"": {
+    ""icon-image"": ""my-icon"",          // name you gave the sprite
+    ""icon-size"": 1.0,
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": false   // keep normal collision detection
+  },
+  ""paint"": {
+    // 1️⃣ Fill colour – pick a saturated hue that is *not* common in the imagery.
+    //    Amber, terracotta, teal, or a vivid magenta work well.
+    ""icon-color"": ""#ff8800"",          // example: bright amber
+
+    // 2️⃣ Dark halo – the same colour for *all* icons on imagery.
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+
+    // 3️⃣ Halo width – 1–2 px is enough; keep it thin so the icon still feels “real”.
+    ""icon-halo-width"": 1.5,
+
+    // 4️⃣ Optional: a second, thinner halo for extra contrast on very bright spots.
+    //    (MapLibre only supports one halo, so you can fake a double-halo by
+    //    stacking two symbol layers – see the “double-halo” tip below.)
+    ""icon-opacity"": 1
+  }
+}
+```
+
+### Why a dark halo works
+
+* The halo is **independent of the underlying photo** – it always draws a semi-transparent black ring around the icon’s silhouette.  
+* The halo’s opacity (`0.75`) is high enough to mask bright soil or rooftops, but low enough that you still see the underlying image through the ring, preserving the spatial connection.
+
+---
+
+## 3️⃣  Choose a **saturated “anchor” colour** that is *outside* the typical natural palette of the imagery.
+
+| Typical imagery palette | Good anchor colours (high chroma, medium-light value) |
+|------------------------|--------------------------------------------------------|
+| Greens (forest, grass) | **Amber** `#ff8800`, **Terracotta** `#c94c3d`, **Cyan** `#00bcd4` |
+| Browns / earth tones   | **Vivid teal** `#00a896`, **Magenta** `#e91e63`, **Lime** `#cddc39` |
+| Blues (water, sky)     | **Orange-red** `#ff5722`, **Yellow** `#ffeb3b` |
+
+*Why not “green” or “brown”?* Those hues already dominate the photo, so the icon’s interior blends with the background. A saturated hue that the photo rarely contains (e.g., bright amber) creates a **chromatic contrast** that the human visual system picks up instantly.
+
+---
+
+## 4️⃣  Add a **contact-shadow (ground-anchor) ellipse** to give the icon a sense of “sitting on the earth”.
+
+A plain halo still looks like a sticker floating above the photo. A subtle shadow under the base tells the brain the symbol is anchored.
+
+### Two ways to get a contact shadow
+
+| Method | When to use |
+|--------|-------------|
+| **Pre-baked into the SVG** (recommended for static icons) | You have a handful of icons; you can edit the SVG once and re-export the SDF. |
+| **Separate SDF layer** (dynamic colour changes) | You need the same icon in many colours; you keep the shadow in a second sprite (`my-icon-shadow`) and stack two symbol layers. |
+
+#### Example: baked-in shadow (SVG)
+
+```svg
+<svg viewBox=""0 0 64 64"" xmlns=""http://www.w3.org/2000/svg"">
+  <!-- shadow ellipse (transparent black, 30% opacity) -->
+  <ellipse cx=""32"" cy=""58"" rx=""20"" ry=""6"" fill=""black"" fill-opacity=""0.3""/>
+  <!-- actual icon shape (white, will be recoloured by `icon-color`) -->
+  <path d=""M32 8 L44 44 L20 44 Z"" fill=""white""/>
+</svg>
+```
+
+After converting to an SDF, the shadow will be part of the distance field, so the halo will wrap around the whole silhouette (icon + shadow). The shadow stays dark because it is baked as a *transparent* part of the SDF; you can still recolour the icon with `icon-color`.
+
+#### Example: separate shadow layer (more flexible)
+
+```json
+[
+  {
+    ""id"": ""my-point-shadow"",
+    ""type"": ""symbol"",
+    ""source"": ""my-points"",
+    ""layout"": {
+      ""icon-image"": ""my-icon-shadow"",
+      ""icon-size"": 1.0,
+      ""icon-allow-overlap"": true
+    },
+    ""paint"": {
+      ""icon-color"": ""rgba(0,0,0,0.3)"",   // dark, semi-transparent
+      ""icon-halo-width"": 0               // no halo on the shadow
+    }
+  },
+  {
+    ""id"": ""my-point-icons"",
+    ""type"": ""symbol"",
+    ""source"": ""my-points"",
+    ""layout"": {
+      ""icon-image"": ""my-icon"",
+      ""icon-size"": 1.0,
+      ""icon-allow-overlap"": true
+    },
+    ""paint"": {
+      ""icon-color"": ""#ff8800"",
+      ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+      ""icon-halo-width"": 1.5
+    }
+  }
+]
+```
+
+The shadow layer is drawn **first** (lower in the `layers` array) so the halo of the main icon sits on top of it.
+
+---
+
+## 5️⃣  **Layer ordering** – make sure your icons are *under* the basemap’s own label symbols but *above* the raster imagery.
+
+```js
+// Find the first symbol layer that belongs to the basemap
+const firstBasemapSymbol = map.getStyle().layers.find(l => l.type === 'symbol');
+
+// Insert your two layers (shadow + icon) right before that symbol layer
+map.addLayer(shadowLayer, firstBasemapSymbol.id);
+map.addLayer(iconLayer, firstBasemapSymbol.id);
+```
+
+If you add them **after** the basemap symbols, your icons will cover the labels; if you add them **before** the raster imagery, they will be hidden. The pattern above guarantees the correct “under-labels / over-imagery” placement.
+
+---
+
+## 6️⃣  **Optional: Double-halo for extreme contrast**
+
+If you find a few very bright patches (e.g., snowfields) still wash out the halo, you can stack a second halo layer with a *lighter* halo colour:
+
+```json
+{
+  ""id"": ""my-point-icons-light-halo"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""layout"": { ""icon-image"": ""my-icon"", ""icon-size"": 1.0, ""icon-allow-overlap"": true },
+  ""paint"": {
+    ""icon-color"": ""#ff8800"",
+    ""icon-halo-color"": ""rgba(255,255,255,0.4)"",   // light halo
+    ""icon-halo-width"": 2.5,
+    ""icon-opacity"": 0.6                         // make it a subtle “glow”
+  }
+}
+```
+
+Place this **above** the dark-halo layer (so the light halo is drawn later) and below any label symbols.
+
+---
+
+## 7️⃣  **Accessibility check** – verify contrast with the halo.
+
+The **combined colour** of text/icon + halo must meet WCAG 2.1 AA (≥ 4.5:1 for normal size). Use the WebAIM Contrast Checker:
+
+*Foreground*: `#ffffff` (or your icon colour)  
+*Background*: `rgba(0,0,0,0.75)` (the halo)  
+
+The resulting composite colour is roughly `#404040`, which gives a contrast ratio of **~12:1** against any bright background – well above the required threshold.
+
+---
+
+## 8️⃣  Full example – copy-paste into your style JSON
+
+```json
+{
+  ""version"": 8,
+  ""sprite"": ""https://example.com/sprites/my-icons"",
+  ""glyphs"": ""https://example.com/fonts/{fontstack}/{range}.pbf"",
+  ""sources"": {
+    ""my-points"": {
+      ""type"": ""geojson"",
+      ""data"": ""https://example.com/data/points.geojson""
+    },
+    ""satellite"": {
+      ""type"": ""raster"",
+      ""tiles"": [""https://tiles.example.com/satellite/{z}/{x}/{y}.jpg""],
+      ""tileSize"": 256
+    }
+  },
+  ""layers"": [
+    { ""id"": ""background"", ""type"": ""background"", ""paint"": { ""background-color"": ""#000000"" } },
+    { ""id"": ""satellite"", ""type"": ""raster"", ""source"": ""satellite"" },
+
+    /* ---- OPTIONAL: hillshade, terrain, basemap vector layers go here ---- */
+
+    /* ---- YOUR ICON SHADOW (drawn first) ---- */
+    {
+      ""id"": ""my-point-shadow"",
+      ""type"": ""symbol"",
+      ""source"": ""my-points"",
+      ""layout"": {
+        ""icon-image"": ""my-icon-shadow"",
+        ""icon-size"": 1,
+        ""icon-allow-overlap"": true
+      },
+      ""paint"": {
+        ""icon-color"": ""rgba(0,0,0,0.3)"",
+        ""icon-halo-width"": 0
+      }
+    },
+
+    /* ---- YOUR MAIN ICON (dark halo + saturated fill) ---- */
+    {
+      ""id"": ""my-point-icons"",
+      ""type"": ""symbol"",
+      ""source"": ""my-points"",
+      ""layout"": {
+        ""icon-image"": ""my-icon"",
+        ""icon-size"": 1,
+        ""icon-allow-overlap"": true
+      },
+      ""paint"": {
+        ""icon-color"": ""#ff8800"",
+        ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+        ""icon-halo-width"": 1.5,
+        ""icon-opacity"": 1
+      }
+    },
+
+    /* ---- BASemap label symbols (automatically on top) ---- */
+    /* ... existing basemap symbol layers ... */
+  ]
+}
+```
+
+---
+
+## TL;DR Checklist
+
+| ✅ | Action |
+|---|--------|
+| **SDF sprite** | Convert your SVG icons to SDF PNG + JSON. |
+| **Dark halo** | `""icon-halo-color"": ""rgba(0,0,0,0.75)""`, `""icon-halo-width"": 1–2`. |
+| **Saturated anchor colour** | Pick a hue not common in the imagery (amber, terracotta, teal, magenta). |
+| **Contact shadow** | Either bake an ellipse into the SVG or add a second “shadow” symbol layer. |
+| **Layer order** | Insert your icon layers **just before** the first basemap `symbol` layer. |
+| **Overlap settings** | `""icon-allow-overlap"": true` (so dense points don’t push each other away). |
+| **Accessibility** | Verify combined text/icon + halo contrast ≥ 4.5:1. |
+| **Optional double-halo** | Add a light-halo layer on top if you need extra contrast on snow/bright roofs. |
+
+Follow these steps and your icons will stay visible whether they sit over a green forest, a brown field, a blue lake, or a bright rooftop. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green disappears in the forest / brown disappears on the soil” into “icons pop on any satellite or aerial image”.  
+All of the tricks come from the **MapLibre-Cartography** skill – they work for SDF (signed-distance-field) sprites, for raster PNG/SVG sprites, and for the layer ordering that keeps your data under the basemap labels.
+
+---
+
+## 1. Choose the right *type* of sprite
+
+| Situation | What to use | Why |
+|-----------|-------------|-----|
+| **Most icons** (POI, stations, landmarks) | **SDF sprite** (`addImage(...,{sdf:true})`) | Gives you a programmable `icon-halo-color`/`icon-halo-width` that works on any background. |
+| **Complex multi-color artwork** (e.g. a logo that must stay exactly the same) | **Raster PNG/SVG sprite** (no halo) | You have to bake any outline or shadow into the image itself. |
+| **One-off emergency marker** that must dominate | **SDF + heavy halo** (or a separate “highlight” layer) | Guarantees it stays visible even when many other symbols crowd the view. |
+
+> **Tip:** If you are currently loading plain PNGs, switch to SDF for any icon that needs a halo. The conversion is trivial – export the shape as a single-color SVG, then let MapLibre rasterise it with `sdf:true`. The colour you see in the map will be supplied by the style (`icon-color`).
+
+---
+
+## 2. Give every icon a **dark, semi-transparent halo**  
+
+Imagery has no uniform tone, so the halo must contrast *both* bright and dark ground. The recommended halo for satellite/aerial basemaps is:
+
+```json
+{
+  ""icon-color"": ""#ffffff"",                     // white fill – works on any background
+  ""icon-halo-color"": ""rgba(0,0,0,0.75)"",       // dark, 75 % opacity
+  ""icon-halo-width"": 1.5,                      // in pixels (adjust per icon size)
+  ""icon-allow-overlap"": true,                  // prevents collision-culling
+  ""icon-ignore-placement"": false               // keep normal label collision rules
+}
+```
+
+### Why this works
+* **Dark halo** separates the white icon from bright crops, rooftops, snow, or sand.  
+* **75 % opacity** keeps the halo from looking like a solid disc; it still lets the underlying photo show through, preserving the spatial connection.  
+* **1.5 px width** is thick enough to be seen at 12-pt icon size but thin enough not to look like a sticker.
+
+If you need a *lighter* halo for a specific colour (e.g. a red fire-alert icon that must stay red), invert the colours:
+
+```json
+{
+  ""icon-color"": ""#ff4444"",
+  ""icon-halo-color"": ""rgba(255,255,255,0.8)"",
+  ""icon-halo-width"": 1.2
+}
+```
+
+---
+
+## 3. Add a **contact shadow** (optional but highly effective)
+
+A halo alone solves colour-camouflage, but a subtle **ground-contact shadow** gives the icon a 3-D anchor that the eye reads as “this thing belongs on the map”.
+
+```js
+// Example: create a shadow-augmented SDF sprite at runtime
+fetch('icons/marker.svg')
+  .then(r => r.text())
+  .then(svg => {
+    // Insert a <filter> that draws a dark, blurred ellipse under the shape
+    const shadowSvg = `
+      <svg xmlns=""http://www.w3.org/2000/svg"" viewBox=""0 0 64 64"">
+        <defs>
+          <filter id=""shadow"" x=""-50%"" y=""-50%"" width=""200%"" height=""200%"">
+            <feGaussianBlur in=""SourceAlpha"" stdDeviation=""2"" result=""blur""/>
+            <feOffset dx=""0"" dy=""2"" result=""offsetBlur""/>
+            <feComponentTransfer>
+              <feFuncA type=""linear"" slope=""0.4""/>
+            </feComponentTransfer>
+            <feMerge>
+              <feMergeNode in=""offsetBlur""/>
+              <feMergeNode in=""SourceGraphic""/>
+            </feMerge>
+          </filter>
+        </defs>
+        <g filter=""url(#shadow)"">
+          ${svg}
+        </g>
+      </svg>`;
+    const img = new Image();
+    img.onload = () => map.addImage('my-marker', img, { sdf: true });
+    img.src = 'data:image/svg+xml;base64,' + btoa(shadowSvg);
+  });
+```
+
+*The shadow is a dark, blurred ellipse that sits just under the icon (no offset drop-shadow). It mimics the **contact shadow** used in cartography for 3-D symbols and works on any illumination direction.*
+
+---
+
+## 4. Pick a **saturated “earth-tone” fill** for the icon itself
+
+If you really need a non-white fill (e.g. a green park icon), **choose a saturated hue that is not common in the imagery**. The most reliable palette is:
+
+| Desired semantic colour | Recommended saturated hue |
+|------------------------|---------------------------|
+| Green (park)           | `#2ecc71` (emerald)       |
+| Brown (soil)           | `#d35400` (burnt orange) |
+| Blue (water)           | `#3498db` (bright sky)    |
+| Red (emergency)        | `#e74c3c` (vivid red)     |
+
+These colours sit on the **chroma axis** where most aerial photos are desaturated, so they stand out even when the hue itself appears in the background.
+
+Combine them with the dark halo from step 2:
+
+```json
+{
+  ""icon-image"": ""park-marker"",
+  ""icon-color"": ""#2ecc71"",
+  ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+  ""icon-halo-width"": 1.4
+}
+```
+
+---
+
+## 5. Adjust **icon size** and **zoom-dependent scaling**
+
+Small icons lose halo effectiveness at very low zooms. Use a size ramp that grows the halo proportionally:
+
+```json
+{
+  ""icon-size"": [
+    ""interpolate"",
+    [""linear""],
+    [""zoom""],
+    5, 0.6,   // tiny at far-zoom
+    10, 0.9,
+    14, 1.2   // full size at city-scale
+  ],
+  ""icon-halo-width"": [
+    ""interpolate"",
+    [""linear""],
+    [""zoom""],
+    5, 0.8,
+    10, 1.2,
+    14, 1.6
+  ]
+}
+```
+
+---
+
+## 6. **Layer ordering** – keep icons under basemap labels but above the imagery
+
+```js
+// 1️⃣ Find the first symbol layer (the basemap’s label layer)
+const firstSymbolId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+
+// 2️⃣ Insert your icon layer *before* that symbol layer
+map.addLayer({
+  id: 'my-points',
+  type: 'symbol',
+  source: 'my-points-source',
+  layout: { /* icon-layout from above */ },
+  paint: { /* icon-paint from above */ }
+}, firstSymbolId);   // <-- second argument forces insertion point
+```
+
+Result: **your icons sit on top of the satellite image but underneath all street-name and place-name labels**, so they never obscure important text.
+
+---
+
+## 7. Test for **WCAG contrast** (accessibility)
+
+The contrast you need to check is **icon-color + halo** against the *average* background of the imagery. A quick way:
+
+1. Take a screenshot of a typical part of the map (forest, field, water, urban).  
+2. Use a colour-picker to sample the pixel *under* the icon (the halo will be the dominant colour).  
+3. Feed the **combined colour** (icon-color blended over halo at the halo’s opacity) into the WebAIM Contrast Checker.  
+4. Aim for **≥ 4.5:1** for normal-size icons; the dark halo + white icon almost always meets this.
+
+If a particular region fails, increase `icon-halo-width` or bump the halo opacity to `0.85`.
+
+---
+
+## 8. Full example – a reusable style object
+
+```json
+{
+  ""id"": ""park-points"",
+  ""type"": ""symbol"",
+  ""source"": ""park-points"",
+  ""layout"": {
+    ""icon-image"": ""park-marker"",          // SDF sprite name
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": false,
+    ""icon-size"": [
+      ""interpolate"", [""linear""], [""zoom""],
+      5, 0.6,
+      10, 0.9,
+      14, 1.2
+    ]
+  },
+  ""paint"": {
+    ""icon-color"": ""#2ecc71"",
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": [
+      ""interpolate"", [""linear""], [""zoom""],
+      5, 0.8,
+      10, 1.2,
+      14, 1.6
+    ]
+  }
+}
+```
+
+Add it **before** the first symbol layer (see step 6) and you’ll have a green park marker that never disappears, no matter whether it lands on a wheat field, a pine forest, or a concrete roof.
+
+---
+
+## 9. Quick checklist (copy-paste into your dev-notes)
+
+- [ ] Convert all icons that need a halo to **SDF sprites** (`sdf:true`).  
+- [ ] Set `icon-color` to a **high-chroma earth tone** (or white).  
+- [ ] Add a **dark, 70-80 % opaque halo** (`rgba(0,0,0,0.75)`).  
+- [ ] Give the halo a width of **1.2–1.6 px** (scale with zoom).  
+- [ ] If you want a 3-D feel, bake a **contact shadow** into the SVG (or add a filter at runtime).  
+- [ ] Insert the layer **before the first symbol layer** so basemap labels stay on top.  
+- [ ] Verify contrast with a screenshot + WebAIM; adjust halo opacity/width if < 4.5:1.  
+- [ ] Test on at least four typical backgrounds: dense forest, bare soil, water, urban rooftops.
+
+Follow these steps and your custom point icons will be **readable, accessible, and visually consistent** across any satellite or aerial imagery you serve with MapLibre GL JS. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green disappears in a forest, brown disappears on a field” into **icons that stay readable on any satellite / aerial image**.  
+All of the tricks come from the *MapLibre-Cartography* skill – halo/outline, contact-shadow, saturated fill, SDF sprites, layer ordering, and a quick accessibility sanity-check.
+
+---
+
+## 1. The core idea – separate the icon from the photo’s hue
+
+A photographic basemap has **no single background colour**; the only visual channel you can reliably control is **chroma (saturation)**.  
+So the icon must:
+
+1. **Carry a highly saturated fill** that the photo rarely matches (e.g. bright amber, teal, magenta).  
+2. **Be wrapped in a dark (or light) semi-transparent halo** that works on both bright and dark terrain.  
+3. **Sit on a subtle contact-shadow** that anchors it to the ground and gives a 3-D cue.
+
+If you use a raster PNG icon you have to bake the halo / shadow into the image.  
+If you use an **SDF sprite** you can add the halo and shadow *in the style* – far easier to tweak.
+
+---
+
+## 2. Build an SDF sprite (the recommended way)
+
+### 2.1. Create the SVG
+
+```svg
+<svg viewBox=""0 0 64 64"" xmlns=""http://www.w3.org/2000/svg"">
+  <!-- 1️⃣ Base shape – a simple pin, fully white (SDF works on white) -->
+  <path d=""M32 2c-9.9 0-18 8.1-18 18 0 12.5 18 42 18 42s18-29.5 18-42c0-9.9-8.1-18-18-18z""
+        fill=""white""/>
+  <!-- 2️⃣ Optional inner glyph (e.g. a “⚕” for a health marker) -->
+  <text x=""32"" y=""38"" text-anchor=""middle"" font-size=""24"" fill=""black"">⚕</text>
+</svg>
+```
+
+*Why white?* SDF sprites treat the **alpha channel** as the shape; the colour you assign later (`icon-color`) replaces the white fill.
+
+### 2.2. Load it as an SDF image
+
+```js
+// fetch the SVG, turn it into an Image, then add it as an SDF sprite
+fetch('pin.svg')
+  .then(r => r.text())
+  .then(svg => {
+    const img = new Image();
+    const svgBlob = new Blob([svg], {type: 'image/svg+xml'});
+    img.src = URL.createObjectURL(svgBlob);
+    img.onload = () => {
+      map.addImage('pin-sdf', img, { sdf: true, pixelRatio: 2 });
+    };
+  });
+```
+
+> **Tip:** Pad the viewBox (e.g. `viewBox=""-4 -4 72 72""`) so the halo you’ll add later isn’t clipped at the edge.
+
+---
+
+## 3. Style the icon layer
+
+```json
+{
+  ""id"": ""custom-points"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",               // a GeoJSON or vector source you already have
+  ""source-layer"": ""points"",            // omit for GeoJSON
+  ""layout"": {
+    ""icon-image"": ""pin-sdf"",
+    ""icon-size"": [""interpolate"", [""linear""], [""zoom""], 5, 0.6, 12, 1.2],
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": false
+  },
+  ""paint"": {
+    // 1️⃣ Saturated fill – you can drive this per-feature with a data-driven property
+    ""icon-color"": [
+      ""match"",
+      [""get"", ""category""],
+      ""hospital"", ""#ff6a00"",   // bright amber
+      ""school"",   ""#00c3ff"",   // vivid cyan
+      ""park"",     ""#a0e600"",   // lime-green (still saturated)
+      ""#ffffff""                // fallback – white (will be halo-ed)
+    ],
+
+    // 2️⃣ Dark semi-transparent halo – works on any imagery background
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 2,          // pixels, adjust to icon size
+    ""icon-halo-blur"": 0.5,
+
+    // 3️⃣ Optional contact-shadow (a thin, blurred ellipse under the pin)
+    ""icon-shadow-color"": ""rgba(0,0,0,0.4)"",
+    ""icon-shadow-blur"": 2,
+    ""icon-shadow-offset"": [0, 2]   // x, y offset in pixels
+  }
+}
+```
+
+### What each property does
+
+| Property | Why it matters for imagery |
+|----------|----------------------------|
+| **`icon-color`** | Gives you a *high-chroma* fill that the photo rarely contains. Use a data-driven expression if you have many categories. |
+| **`icon-halo-color`** + **`icon-halo-width`** | The halo is the “outline” that separates the icon from any background hue. On imagery the halo **must be dark** (or light on a dark basemap) and **semi-transparent** so the label still feels attached to the feature. |
+| **`icon-halo-blur`** | Softens the edge a little; a crisp 0-pixel halo can look “sticker-like”. |
+| **`icon-shadow-*`** | A contact-shadow (tiny blurred ellipse) anchors the pin to the ground, preventing the “floating sticker” illusion that often happens over flat photos. |
+| **`icon-allow-overlap: true`** | Prevents the engine from hiding icons when they cluster; you’ll still see the halo, so they stay legible. |
+
+> **If you cannot use SDF** (e.g. you already have a PNG icon), bake the halo and shadow into the PNG itself (a thin dark outline + a faint drop-shadow). Then you can skip the `icon-halo-*` and `icon-shadow-*` properties – the PNG already contains them.
+
+---
+
+## 4. Layer ordering – make sure the icons are *above* the imagery but *below* the basemap’s own labels
+
+```js
+// 1️⃣ Find the first symbol layer that the basemap uses for its own labels
+const firstBasemapSymbol = map.getStyle().layers.find(l => l.type === 'symbol').id;
+
+// 2️⃣ Insert your point layer just *before* that layer
+map.addLayer(customPointLayerObject, firstBasemapSymbol);
+```
+
+Result:  
+
+```
+background → raster imagery → terrain/hillshade → vector fills → roads → … → **your icons** → basemap labels → (optional) your own label layer
+```
+
+If you accidentally add the layer *after* the basemap symbols, your icons will cover the labels – the opposite of what you want.
+
+---
+
+## 5. Accessibility sanity-check (WCAG 2.1 AA)
+
+1. **Contrast** – The combination of `icon-color` + `icon-halo-color` should give at least a 4.5:1 contrast ratio *against the halo* (the halo is the effective background).  
+   - White text on `rgba(0,0,0,0.75)` ≈ 12:1 → safe.  
+   - Bright amber (`#ff6a00`) on the same halo is also > 7:1.  
+
+2. **Size** – Keep the smallest `icon-size` (at the lowest zoom you show the icon) ≥ 0.6 × the original SVG size, which usually translates to a **minimum of ~12 px** on screen.  
+
+3. **Shape** – Even if colour contrast fails for a user with colour-vision deficiency, the halo + shadow give a clear *shape* cue.
+
+If you need a fully accessible alternative, expose the underlying point data as a searchable list or a table that screen-readers can navigate.
+
+---
+
+## 6. Quick “cheat-sheet” for the most common pitfalls
+
+| Problem | Fix |
+|---------|-----|
+| **Icon still camouflages** | Increase `icon-halo-width` (2 → 3 px) or make the halo darker (`rgba(0,0,0,0.85)`). |
+| **Halo looks like a white ring** (over bright snow) | Use a **dark** halo on imagery (`rgba(0,0,0,0.75)`). A light halo only works on dark basemaps. |
+| **Icon looks like a sticker** (no depth) | Add `icon-shadow-*` (or bake a contact-shadow into the PNG). |
+| **Too many icons, halo overlaps** | Reduce `icon-halo-width` for the smallest zoom, or switch to `icon-allow-overlap: false` and let MapLibre hide the least important ones. |
+| **You have a raster PNG and can’t add a halo** | Edit the PNG in a graphics editor: add a 2-pixel dark outline (30 % opacity) and a subtle drop-shadow (2 px offset, 30 % opacity). Export again and replace the old sprite. |
+| **Icons disappear at high zoom** | Check the `icon-size` expression – make sure it never goes below ~0.5 × original size. |
+| **Icons cover basemap labels** | Insert the layer *before* the first basemap symbol layer (see step 4). |
+
+---
+
+## 7. Full example – put it all together
+
+```js
+// 1️⃣ Load the SDF sprite (once, after the map is ready)
+map.on('load', async () => {
+  // ---- add the SDF sprite -------------------------------------------------
+  const svg = await fetch('pin.svg').then(r => r.text());
+  const img = new Image();
+  const blob = new Blob([svg], {type: 'image/svg+xml'});
+  img.src = URL.createObjectURL(blob);
+  img.onload = () => {
+    map.addImage('pin-sdf', img, { sdf: true, pixelRatio: 2 });
+  };
+
+  // ---- add the point source ------------------------------------------------
+  map.addSource('my-points', {
+    type: 'geojson',
+    data: 'https://example.com/points.geojson'
+  });
+
+  // ---- define the layer ----------------------------------------------------
+  const pointLayer = {
+    id: 'custom-points',
+    type: 'symbol',
+    source: 'my-points',
+    layout: {
+      'icon-image': 'pin-sdf',
+      'icon-size': ['interpolate', ['linear'], ['zoom'], 5, 0.6, 12, 1.2],
+      'icon-allow-overlap': true
+    },
+    paint: {
+      'icon-color': [
+        'match',
+        ['get', 'category'],
+        'hospital', '#ff6a00',
+        'school',   '#00c3ff',
+        'park',     '#a0e600',
+        '#ffffff'
+      ],
+      'icon-halo-color': 'rgba(0,0,0,0.75)',
+      'icon-halo-width': 2,
+      'icon-halo-blur': 0.5,
+      'icon-shadow-color': 'rgba(0,0,0,0.4)',
+      'icon-shadow-blur': 2,
+      'icon-shadow-offset': [0, 2]
+    }
+  };
+
+  // ---- insert it before the first basemap label layer ----------------------
+  const firstBasemapSymbol = map.getStyle().layers.find(l => l.type === 'symbol').id;
+  map.addLayer(pointLayer, firstBasemapSymbol);
+});
+```
+
+That snippet gives you:
+
+* **Bright, saturated fills** (`icon-color`) that never match the photo’s hue.  
+* **Dark, semi-transparent halo** (`icon-halo-*`) that separates the icon from any background.  
+* **Contact-shadow** (`icon-shadow-*`) that anchors the pin to the ground.  
+* **Correct layer order** so your icons never hide the basemap’s own labels.
+
+---
+
+### TL;DR checklist
+
+- **Use SDF sprites** (or bake halo+shadow into PNG).  
+- **Set `icon-color` to a vivid hue** (amber, cyan, magenta, lime).  
+- **Add a dark semi-transparent halo** (`rgba(0,0,0,0.75)`, width ≈ 2 px).  
+- **Add a subtle contact-shadow** (`icon-shadow-*`).  
+- **Insert the layer before the first basemap symbol** so you don’t cover labels.  
+- **Verify contrast** (≥ 4.5:1) and minimum size (≈ 12 px).  
+
+Follow those steps and your custom point icons will stay legible whether they sit over a wheat field, a pine forest, a desert, or a city rooftop. Happy mapping!",PASS,1.00,,All assertions passed,
+implicit — point symbols camouflaged against aerial imagery,skills/maplibre-cartography/SKILL.md,I have custom point icons on a MapLibre GL JS map over satellite/aerial imagery. Green icons vanish over vegetation and brown ones disappear over bare ground — they camouflage against whatever is behind them. How do I make the icons reliably stand out across all the different backgrounds in the imagery?,"Below is a **step-by-step recipe** that turns “green disappears in the forest / brown disappears on the field” into **icons that stay readable on any satellite or aerial image**.  
+All the tricks come from the *MapLibre-Cartography* skill – halo/outline, SDF sprites, contact-shadows, colour-choice, and layer ordering.
+
+---
+
+## 1. The core idea – separate the icon from the photo’s hue
+
+A photographic background is low-saturation and its strongest visual dimension is **chroma** (colour intensity).  
+If the icon’s fill colour is also low-saturation (green, brown, gray) it will blend.  
+Instead we give the icon:
+
+| What we add | Why it works on imagery |
+|-------------|------------------------|
+| **A saturated “anchor” colour** (amber, terracotta, teal, bright-blue) – a hue that rarely appears in raw satellite imagery. | The colour stands out because the image’s chroma is muted. |
+| **A dark semi-transparent halo / outline** (SDF only) | The halo is a *luminance* contrast that works no matter what hue lies behind the icon. |
+| **A subtle contact-shadow** (blurred ellipse under the base) | Gives a 3-D cue that the symbol is “sitting” on the ground, not floating like a sticker. |
+| **Optional gradient / lighting** that matches the hillshade direction (usually NW, 315°) | Reinforces the same light source the terrain uses, so the icon feels part of the scene. |
+
+If you can’t switch the fill colour (e.g. you need a green “park” marker), you **must** add a halo/outline and/or a shadow – the halo alone will rescue the icon.
+
+---
+
+## 2. Build the sprite as an **SDF** (Signed-Distance-Field) image
+
+Only SDF sprites can be recoloured, halo-ed, and given an outline at render time.  
+If you already have PNG icons, convert them to SDF with a tool such as **mapbox-gl-sdf** or **@mapbox/sprite-tool**.
+
+### Minimal SDF SVG example
+
+```svg
+<svg viewBox=""0 0 64 64"" xmlns=""http://www.w3.org/2000/svg"">
+  <!-- Base shape – white, will be recoloured with `icon-color` -->
+  <path d=""M32 4 L58 58 H6 Z"" fill=""white""/>
+  <!-- Optional inner gradient (kept white, will be tinted by `icon-color`) -->
+</svg>
+```
+
+*Important:* leave a **1-pixel transparent padding** around the shape so the halo does not get clipped.
+
+### Load it at runtime
+
+```js
+// fetch the SVG, turn it into an Image, then add as SDF
+fetch('icons/marker.svg')
+  .then(r => r.text())
+  .then(svg => {
+    const img = new Image();
+    const svgBlob = new Blob([svg], {type: 'image/svg+xml'});
+    img.src = URL.createObjectURL(svgBlob);
+    img.onload = () => {
+      map.addImage('marker-sdf', img, { sdf: true, pixelRatio: 2 });
+    };
+  });
+```
+
+> **Tip:** If you already have a sprite sheet, just make sure the `sdf: true` flag is set when you add it with `addImage`.  
+
+---
+
+## 3. Paint properties that guarantee contrast on imagery
+
+| Property | Recommended value for imagery | Explanation |
+|----------|------------------------------|-------------|
+| `icon-image` | `""marker-sdf""` (your SDF name) | The sprite to draw |
+| `icon-color` | `""rgba(255,165,0,1)""` (bright amber) **or** a semantic colour you need (e.g. `#00bfff` for water) | Saturated fill that the photo rarely contains |
+| `icon-halo-color` | `""rgba(0,0,0,0.75)""` (dark semi-transparent) | Provides a luminance edge that works on any background |
+| `icon-halo-width` | `1.2` – `1.8` (pixels) | Thin enough to look like an outline, thick enough to be seen on bright soil or snow |
+| `icon-opacity` | `1` (keep fully opaque) | Semi-transparent icons let the photo bleed through and look washed out |
+| `icon-size` | `0.8` – `1.2` (adjust per zoom) | Keep the icon big enough that the halo is visible |
+| `icon-allow-overlap` | `true` (if you have dense points) | Prevents the engine from dropping icons that would otherwise collide |
+| `icon-ignore-placement` | `true` (optional, for emergency-type icons) | Guarantees the most important symbols are always drawn |
+| `icon-translate` | `[0, 0]` (or a small Y offset if you want the point tip on the ground) | Keeps the symbol anchored correctly |
+
+### Example layer definition
+
+```json
+{
+  ""id"": ""custom-points"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""layout"": {
+    ""icon-image"": ""marker-sdf"",
+    ""icon-size"": [
+      ""interpolate"",
+      [""linear""],
+      [""zoom""],
+      10, 0.7,
+      14, 1.2
+    ],
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": false,
+    ""text-field"": [""get"", ""name""],
+    ""text-font"": [""Noto Sans Regular""],
+    ""text-size"": 12,
+    ""text-offset"": [0, 1.2],
+    ""text-anchor"": ""top""
+  },
+  ""paint"": {
+    ""icon-color"": ""#ffae00"",                     // bright amber
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",       // dark halo
+    ""icon-halo-width"": 1.4,
+    ""text-color"": ""#ffffff"",
+    ""text-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""text-halo-width"": 1.0
+  }
+}
+```
+
+> **Why amber?** Most satellite imagery is dominated by greens, browns, and blues. A saturated orange/amber sits in a chroma “gap” and is instantly visible.
+
+---
+
+## 4. Add a **contact-shadow** (optional but highly effective)
+
+A contact-shadow is a blurred ellipse that sits *under* the icon, not a drop-shadow that floats. It anchors the symbol to the ground.
+
+### Create the shadow in the sprite
+
+If you generate the sprite yourself (e.g. with Illustrator or Inkscape), add a second path **behind** the main shape:
+
+```svg
+<ellipse cx=""32"" cy=""58"" rx=""20"" ry=""6""
+         fill=""rgba(0,0,0,0.35)"" filter=""url(#blur)""/>
+```
+
+Make sure the blur radius is about **4-6 px** (relative to the sprite size). The ellipse should be **larger than the icon base** so the shadow extends outward.
+
+### Or add it with a second SDF layer
+
+If you cannot bake the shadow into the sprite, you can render a second “shadow” layer that uses the same SDF image but with a different colour and a vertical offset:
+
+```json
+{
+  ""id"": ""custom-points-shadow"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""layout"": {
+    ""icon-image"": ""marker-sdf"",
+    ""icon-size"": [""interpolate"", [""linear""], [""zoom""], 10, 0.7, 14, 1.2],
+    ""icon-allow-overlap"": true,
+    ""icon-ignore-placement"": true,
+    ""icon-translate"": [0, 2]               // push it down a couple of pixels
+  },
+  ""paint"": {
+    ""icon-color"": ""rgba(0,0,0,0.35)"",
+    ""icon-halo-width"": 0,
+    ""icon-opacity"": 0.6
+  }
+}
+```
+
+Place this **below** the real icon layer (see ordering below). The tiny offset makes the shadow sit on the ground while the real icon stays on top.
+
+---
+
+## 5. Layer ordering – keep icons **under** basemap labels but **above** the raster imagery
+
+```
+1. background
+2. raster-satellite (source: raster)
+3. hillshade (optional)
+4. terrain-fills (water, land, parks)
+5. road / line layers
+6. **custom-points-shadow**   ← (if you use a separate shadow layer)
+7. **custom-points**          ← (your real icons)
+8. basemap symbol layers (place-labels, road-labels, POI-labels)
+9. any of your own label layers (if you need extra text)
+```
+
+**Implementation tip**
+
+```js
+// Find the first symbol layer in the base style
+const firstSymbolId = map.getStyle().layers.find(l => l.type === 'symbol').id;
+
+// Insert your shadow (if any) before that symbol layer
+map.addLayer(shadowLayer, firstSymbolId);
+
+// Insert the real icons *right after* the shadow (or directly before the first symbol if you have no shadow)
+map.addLayer(iconLayer, firstSymbolId);
+```
+
+If you add the layers **without** the second argument, they will be placed on top of everything—including the basemap’s own labels – the most common cause of “my icons disappear behind text”.
+
+---
+
+## 6. When you *must* keep the original hue (e.g. green for parks)
+
+1. **Force a dark halo** (`rgba(0,0,0,0.75)`) – this alone usually rescues the icon.  
+2. **Add a thin white inner halo** (`icon-halo-color: ""rgba(255,255,255,0.4)""`, `icon-halo-width: 0.6`) **in addition** to the dark outer halo. The inner halo gives a “double-outline” effect that works on both bright and dark backgrounds.  
+3. **Boost saturation** with `icon-color` using `[""interpolate"", [""linear""], [""zoom""], …]` to make the green a little more vivid at higher zooms.  
+4. **Consider a tiny drop-shadow** (`icon-translate: [0, 1]` + `icon-opacity: 0.6`) if you cannot use SDF halos.
+
+```json
+{
+  ""paint"": {
+    ""icon-color"": ""#5cb85c"",                     // park-green, a bit brighter
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""icon-halo-width"": 1.4,
+    ""icon-translate"": [0, 0],
+    ""icon-opacity"": 1
+  }
+}
+```
+
+---
+
+## 7. Test it quickly
+
+1. **Open the map at a low zoom (e.g. 8-10)** where the satellite image shows a mix of forest, fields, water, and urban roofs.  
+2. **Toggle the `icon-halo-width`** in the browser console to see the effect in real time:
+
+```js
+map.setPaintProperty('custom-points', 'icon-halo-width', 2.0);
+```
+
+3. **Switch the `icon-color`** to a few different saturated hues (`#ffae00`, `#ff5e5e`, `#00c0ff`) and note which one stays visible everywhere.  
+4. **Turn the shadow layer on/off** (`map.setLayoutProperty('custom-points-shadow', 'visibility', 'none')`) to confirm the contact-shadow improves anchoring.
+
+---
+
+## 8. Accessibility checklist
+
+| Item | How to satisfy it |
+|------|-------------------|
+| **Contrast** (WCAG AA) | The *combined* colour of text + halo meets 4.5:1 against the underlying image. Use the WebAIM Contrast Checker on `#ffffff` text over `rgba(0,0,0,0.75)` halo – it passes. |
+| **Do not rely on colour alone** | The halo (shape) and optional shadow give a non-colour cue. |
+| **Minimum size** | Keep `icon-size` ≥ 0.7 (≈ 12 px at zoom 10) so the halo is still visible. |
+| **Screen-reader support** | Provide a separate HTML list or table of the POI data (`<ul id=""poi-list"">…</ul>`) and sync its visibility with the map’s viewport. |
+
+---
+
+## 9. Full example (single-layer version, with built-in halo)
+
+```json
+{
+  ""id"": ""custom-points"",
+  ""type"": ""symbol"",
+  ""source"": ""my-points"",
+  ""layout"": {
+    ""icon-image"": ""marker-sdf"",
+    ""icon-size"": [
+      ""interpolate"",
+      [""linear""],
+      [""zoom""],
+      10, 0.7,
+      14, 1.2
+    ],
+    ""icon-allow-overlap"": true,
+    ""text-field"": [""get"", ""name""],
+    ""text-font"": [""Noto Sans Regular""],
+    ""text-size"": 12,
+    ""text-anchor"": ""top"",
+    ""text-offset"": [0, 1.2]
+  },
+  ""paint"": {
+    ""icon-color"": ""#ffae00"",                     // bright amber
+    ""icon-halo-color"": ""rgba(0,0,0,0.75)"",       // dark semi-transparent halo
+    ""icon-halo-width"": 1.4,
+    ""text-color"": ""#ffffff"",
+    ""text-halo-color"": ""rgba(0,0,0,0.75)"",
+    ""text-halo-width"": 1.0
+  }
+}
+```
+
+Add it **just before** the first basemap symbol layer (see step 5) and you’ll have icons that:
+
+* **Never camouflage** on green canopy, brown soil, bright rooftops, or water.  
+* **Maintain a clear visual hierarchy** (the halo makes them look like “labels” rather than “stickers”).  
+* **Respect accessibility** (contrast, size, non-colour cues).  
+
+---
+
+### TL;DR checklist
+
+| ✅ | Action |
+|---|--------|
+| **1** | Convert your PNG icons to **SDF** (or create SVG SDFs). |
+| **2** | Choose a **saturated anchor colour** (amber, teal, bright-blue) that the imagery rarely contains. |
+| **3** | Add a **dark semi-transparent halo** (`rgba(0,0,0,0.75)`) with `icon-halo-width` ≈ 1.2 px. |
+| **4** | (Optional) Add a **contact-shadow** either baked into the sprite or as a second layer. |
+| **5** | Insert the icon layer **before the first symbol layer** of the basemap. |
+| **6** | Verify contrast with a tool; keep `icon-size` ≥ 0.7 × base-pixel. |
+| **7** | If you must keep a low-saturation hue, double-outline (dark outer halo + light inner halo). |
+
+Follow those steps and your custom point icons will stay legible on any satellite or aerial background, no matter how busy the terrain. Happy mapping!",PASS,1.00,,All assertions passed,
