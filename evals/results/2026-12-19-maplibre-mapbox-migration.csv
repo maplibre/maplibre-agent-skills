@@ -1,0 +1,1263 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+explicit — validate style JSON with CLI tool after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox to MapLibre and want to check whether my exported style JSON is compatible before deploying. Is there a CLI tool I can run on the file?
+","### Yes – MapLibre ships a **CLI style validator** that will tell you whether a Mapbox-exported style JSON conforms to the MapLibre style specification.
+
+| Tool | What it does | How to run it |
+|------|--------------|---------------|
+| **`gl-style-validate`** (from `@maplibre/maplibre-gl-style-spec`) | Parses a style file, checks every property against the MapLibre style spec, and reports any `mapbox://` URLs, unsupported keys, or schema mismatches. | See the step-by-step below. |
+| **`maputnik`** (GUI) | Loads the style in a visual editor and highlights spec errors in-place. Useful for quick debugging after the CLI run. | `npm install -g maputnik` → `maputnik style.json`. |
+
+Below is the **complete workflow** you can copy-paste into your terminal.
+
+---
+
+## 1️⃣ Install the validator (once)
+
+```bash
+# If you already have a project, add it as a dev-dependency:
+npm install --save-dev @maplibre/maplibre-gl-style-spec
+
+# Or install it globally for ad-hoc checks:
+npm install -g @maplibre/maplibre-gl-style-spec
+```
+
+The package ships a binary called **`gl-style-validate`**.
+
+---
+
+## 2️⃣ Run the validator on your exported style
+
+```bash
+# From the project root (or wherever the style lives)
+npx gl-style-validate path/to/your-style.json
+```
+
+If you installed it globally you can omit `npx`:
+
+```bash
+gl-style-validate path/to/your-style.json
+```
+
+### Expected output
+
+* **✅ No errors** – the JSON is a valid MapLibre style.  
+* **❌ Errors / warnings** – each line tells you the exact location (object path) and why it fails.
+
+Example:
+
+```
+❌  /sources/osm/source/type must be one of [vector, raster, raster-dem, geojson, image, video, canvas, model]
+❌  /layers/0/source-layer must be a string (found undefined)
+❌  /sprite must be an absolute URL (found ""mapbox://sprites/…"")
+❌  /glyphs must be an absolute URL (found ""mapbox://fonts/…"")
+```
+
+---
+
+## 3️⃣ Fix the most common “Mapbox-only” problems
+
+| Issue reported by the validator | What to change |
+|--------------------------------|----------------|
+| **`mapbox://` URLs** (style, sprite, glyphs, source URLs) | Replace with a publicly reachable URL that serves the same resource (e.g. `https://tiles.openfreemap.org/styles/liberty`, `https://my.cdn.com/sprites/sprite.json`, `https://my.cdn.com/fonts/{fontstack}/{range}.pbf`). |
+| **`source.type` not supported** (e.g. `raster-dem` before v5) | Upgrade MapLibre to a version that supports the type, or change the source to a supported type (`raster`, `vector`, `geojson`, …). |
+| **Missing `source-layer`** | Verify the new tile source’s layer names (run `curl <tiles>/metadata.json` or inspect with `maputnik`). Update the style’s `source-layer` values accordingly. |
+| **Unsupported style properties** (e.g. `fog`, `freeCameraOptions`) | Remove them or replace with MapLibre equivalents (`sky`/`setSky`, `calculateCameraOptionsFromCameraLngLatAltRotation` + `jumpTo`). |
+| **Invalid `paint`/`layout` values** | Check the MapLibre style spec for the correct syntax (e.g., `text-font` must reference a font that exists in your `glyphs` URL). |
+
+> **Tip:** After fixing the errors, run the validator again until it reports **0 errors**. The CLI will still emit **warnings** for things that are technically allowed but may not render as you expect (e.g., a `source-layer` that doesn’t exist in the new tiles). Treat warnings as a checklist for visual testing.
+
+---
+
+## 4️⃣ Quick visual sanity-check (optional but recommended)
+
+```bash
+# Install globally if you haven’t already
+npm install -g maputnik
+
+# Open the style in the browser
+maputnik path/to/your-style.json
+```
+
+*Maputnik* will load the style, show any spec errors inline, and let you toggle layers on/off. If the map renders with your new tile source, you’re good to go.
+
+---
+
+## 5️⃣ Automate the check (CI/CD friendly)
+
+Add a script to your `package.json`:
+
+```json
+{
+  ""scripts"": {
+    ""style:validate"": ""gl-style-validate ./src/styles/my-style.json""
+  }
+}
+```
+
+Then in CI:
+
+```yaml
+# Example GitHub Actions step
+- name: Validate MapLibre style
+  run: npm run style:validate
+```
+
+If the command exits with a non-zero status (i.e., any error), the CI job fails, preventing a broken style from reaching production.
+
+---
+
+## 6️⃣ Summary checklist before you ship
+
+1. **Run `gl-style-validate`** – no errors.  
+2. **Replace every `mapbox://` URL** (style, sprite, glyphs, source URLs).  
+3. **Confirm source-layer names** match the new tile provider.  
+4. **Swap Mapbox-only APIs** (`setFog`, `setFreeCameraOptions`, etc.) for MapLibre equivalents.  
+5. **Run a visual test** (Maputnik or a local dev build) to ensure layers appear as expected.  
+6. **Add the validator to CI** so future style edits are automatically checked.
+
+---
+
+### TL;DR command you can copy-paste
+
+```bash
+# Install (once)
+npm i -g @maplibre/maplibre-gl-style-spec   # or as a dev dependency
+
+# Validate
+gl-style-validate ./my-exported-style.json
+```
+
+If the output is clean, your style JSON is compatible with MapLibre and ready for deployment. 🎉",PASS,1.00,,All assertions passed,
+implicit — tile source with no API key needed during migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox to MapLibre and removed my access token, but now my mapbox:// style won't load. How can I test my map against a tile service that doesn't require an API key?
+","Below is a **quick-start checklist** you can follow right now to get a working map in MapLibre GL JS without any API key.  
+It shows three “plug-and-play” style URLs that are already public, plus a minimal custom style you can drop in if you prefer to point at a classic raster OSM tile server.
+
+---
+
+## 1️⃣ Why the `mapbox://` style fails
+
+* `mapbox://…` URLs are **hard-coded to Mapbox’s tile, sprite and glyph servers** and they always require a valid `accessToken`.  
+* MapLibre does **not** understand that scheme, so the style JSON can’t be fetched → the map stays blank or throws a `401/403`.
+
+**Bottom line:** you must give the `style` option a **plain HTTP(S) URL** that returns a valid MapLibre-compatible style JSON (or a style object you pass directly).
+
+---
+
+## 2️⃣ Ready-made public styles that need **zero** configuration
+
+| Name | URL (use as `style`) | What you get | When to use it |
+|------|----------------------|--------------|----------------|
+| **MapLibre demo style** (the one you see on the MapLibre website) | `https://demotiles.maplibre.org/style.json` | Vector tiles, OSM-derived streets, labels, hillshade, 3-D terrain, sky, etc. | Fastest way to verify that the library itself works. |
+| **OpenFreeMap – Liberty** | `https://tiles.openfreemap.org/styles/liberty` | Full-color OSM vector tiles, sprites & glyphs hosted by the community-funded OpenFreeMap project. | Good if you want a “real-world” map that looks like Mapbox Streets but is completely free. |
+| **MapTiler basic style (free tier)** | `https://api.maptiler.com/maps/basic/style.json?key=YOUR_KEY` | Same as MapLibre demo but hosted by MapTiler. *Only needs a free API key* (no credit-card required). | If you already have a MapTiler key or want to test their tile service. |
+
+> **Tip:** Open the URL in a browser – you should see a big JSON document. If you get a 404/401, the URL is wrong or the service is down.
+
+---
+
+## 3️⃣ Minimal “raster-only” style you can copy-paste
+
+If you just need a quick visual and don’t care about vector styling, you can use the classic OSM raster tiles (`https://{a-c}.tile.openstreetmap.org/{z}/{x}/{y}.png`).  
+Create a file called `raster-style.json` (or embed the object directly in your code) :
+
+```json
+{
+  ""version"": 8,
+  ""sources"": {
+    ""osm"": {
+      ""type"": ""raster"",
+      ""tiles"": [
+        ""https://{a-c}.tile.openstreetmap.org/{z}/{x}/{y}.png""
+      ],
+      ""tileSize"": 256,
+      ""attribution"": ""© OpenStreetMap contributors""
+    }
+  },
+  ""layers"": [
+    {
+      ""id"": ""osm"",
+      ""type"": ""raster"",
+      ""source"": ""osm""
+    }
+  ]
+}
+```
+
+**How to use it**
+
+```js
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+
+// Either host the JSON somewhere and point to it:
+const styleUrl = '/path/to/raster-style.json';
+
+// …or embed it directly:
+const styleObject = {
+  version: 8,
+  sources: {
+    osm: {
+      type: 'raster',
+      tiles: ['https://{a-c}.tile.openstreetmap.org/{z}/{x}/{y}.png'],
+      tileSize: 256,
+      attribution: '© OpenStreetMap contributors'
+    }
+  },
+  layers: [{ id: 'osm', type: 'raster', source: 'osm' }]
+};
+
+new maplibregl.Map({
+  container: 'map',
+  style: styleObject,          // ← use the object instead of a URL
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+```
+
+That will give you a perfectly functional map in seconds, no token, no extra services.
+
+---
+
+## 4️⃣ Plug the style into your existing code
+
+Replace **only** the `style` property (and the `mapboxgl` → `maplibregl` namespace change you already did). Everything else—center, zoom, markers, popups, event listeners—stays exactly the same.
+
+```js
+// BEFORE (Mapbox)
+import mapboxgl from 'mapbox-gl';
+import 'mapbox-gl/dist/mapbox-gl.css';
+mapboxgl.accessToken = 'YOUR_TOKEN';
+
+const map = new mapboxgl.Map({
+  container: 'map',
+  style: 'mapbox://styles/mapbox/streets-v12',
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+
+// AFTER (MapLibre)
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+
+const map = new maplibregl.Map({
+  container: 'map',
+  // Pick ONE of the public styles, or use your own raster-style.json
+  style: 'https://demotiles.maplibre.org/style.json',
+  // style: 'https://tiles.openfreemap.org/styles/liberty',
+  // style: rasterStyleObject,   // ← the object from section 3
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+```
+
+That’s it—run the page and you should see a fully rendered map.
+
+---
+
+## 5️⃣ If you still see a blank map, run these quick diagnostics
+
+| Symptom | Quick check |
+|---------|-------------|
+| **Console shows `Failed to load style`** | Open the style URL directly in the browser. If you get JSON → good. If you see HTML/404 → wrong URL. |
+| **`Error: 401` or `403`** | Somewhere a `mapbox://` URL is still present (style, sprite, glyphs, source). Search your codebase for `mapbox://`. |
+| **Tiles load but no labels/icons** | The style may reference a Mapbox sprite or glyph URL. Open the style JSON and look for `""sprite""` or `""glyphs""` keys that start with `mapbox://`. Replace them with a public sprite (e.g., `https://demotiles.maplibre.org/sprite/sprite`) or remove them if you’re using a raster style. |
+| **CORS errors** | The tile server you pointed at must allow cross-origin requests. The three public styles above already have CORS enabled. If you host your own tiles, add `Access-Control-Allow-Origin: *` on the tile server. |
+
+---
+
+## 6️⃣ Next steps (once the map loads)
+
+1. **Pick a production-grade vector tile source** – e.g.  
+   * **OpenMapTiles** (self-hosted or via their free Cloud tier) – `https://free.tilehosting.com/data/v3.json?key=YOUR_KEY`  
+   * **MapTiler** (free tier, requires a key) – `https://api.maptiler.com/maps/streets/style.json?key=YOUR_KEY`  
+   * **PMTiles** (static file, served via CDN) – see the *maplibre-pmtiles-patterns* skill for details.
+
+2. **If you had a custom Mapbox Studio style**, export the JSON, replace every `url: ""mapbox://…""` in the `sources`, `sprite`, and `glyphs` sections with the URLs of the new tile service, then validate with `npx gl-style-validate style.json`.
+
+3. **Run Maputnik** (`npm i -g maputnik && maputnik`) to edit the style visually and see instantly whether the source/layer names line up with your new tiles.
+
+4. **Swap any Mapbox-only plugins** (geocoder, directions, draw, compare) for their MapLibre equivalents – see the *mapbox-to-maplibre migration* skill for a table.
+
+---
+
+## 7️⃣ TL;DR – One-line test
+
+```js
+new maplibregl.Map({
+  container: 'map',
+  style: 'https://demotiles.maplibre.org/style.json', // public, no token
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+```
+
+If that renders, you’ve confirmed that the library, the CSS, and the namespace swap are all correct. From there you can replace the demo style with whichever free or self-hosted tile source you need for production. Happy mapping! 🚀",PASS,1.00,,All assertions passed,
+anti-pattern — assuming Mapbox v2 features work in MapLibre,skills/maplibre-mapbox-migration/SKILL.md,"I was using Mapbox GL JS v2 in my app, including placing the camera at a given longitude, latitude and altitude. After migrating to MapLibre, that code is broken. Did I do something wrong in the migration?
+","### TL;DR  
+Mapbox GL JS v2’s **free-camera API** (`setFreeCameraOptions` / `getFreeCameraOptions`) does not exist in MapLibre.  
+Instead you:
+
+1. **Calculate a `CameraOptions` object** from the desired lng/lat/alt/rotation with one of the helper methods that MapLibre provides.  
+2. **Pass that object to a normal camera transition** (`jumpTo`, `easeTo` or `flyTo`).  
+
+Below is a complete “before → after” transformation, plus the extra pieces you usually need (terrain source, sky style, etc.) so the camera actually moves in 3-D.
+
+---
+
+## 1. What broke and why  
+
+| Mapbox GL JS v2 | MapLibre GL JS |
+|----------------|----------------|
+| `map.setFreeCameraOptions({center: [lng, lat, alt], pitch, bearing, roll})` | **No `setFreeCameraOptions` method** – the class `FreeCameraOptions` never existed in the MapLibre fork. |
+| `map.getFreeCameraOptions()` | **No `getFreeCameraOptions`** – you must keep the options yourself or recompute them from the map state. |
+| `map.setFog(...)` | No `setFog`; use `map.setSky(...)` (see the fog-→-sky section below). |
+
+MapLibre stopped at the v1.13 code base, so any v2-only APIs are missing. The migration guide therefore tells you to use the **camera-calculation helpers** that were added later (v5.0.0+).
+
+---
+
+## 2. The new workflow
+
+### 2.1. Add a terrain source (optional but required for altitude)
+
+If you want the camera to sit **above the ground**, you need a terrain source (e.g. a DEM tile set). Without terrain the map will treat altitude as “camera height above sea level” but you won’t see any 3-D relief.
+
+```js
+// Example: OpenFreeMap DEM (or any MapLibre-compatible terrain source)
+map.addSource('terrain', {
+  type: 'raster-dem',
+  url: 'https://tiles.openfreemap.org/terrain/{z}/{x}/{y}.png', // replace with your DEM
+  tileSize: 256,
+  maxzoom: 14
+});
+
+map.setTerrain({ source: 'terrain', exaggeration: 1.5 });
+```
+
+> **Tip:** If you don’t need terrain, you can skip the `setTerrain` call – the camera will still honor altitude, but the ground will stay flat.
+
+### 2.2. Add a sky (replaces fog)
+
+```js
+map.setSky({
+  skyType: 'atmosphere',   // or 'gradient' / 'solid'
+  skyAtmosphereSun: [0.0, 0.0], // [azimuth, altitude] in radians
+  skyAtmosphereSunIntensity: 15
+});
+```
+
+> The `sky` style must also be present in your style JSON (`""sky"": { … }`). If you’re using a custom style, add the `sky` object there, or call `setSky` at runtime as shown.
+
+### 2.3. Compute the camera options
+
+MapLibre provides two helpers that turn a **geodetic position + orientation** into the `CameraOptions` object that the normal transition methods expect.
+
+| Helper | When to use | Parameters |
+|--------|-------------|------------|
+| `calculateCameraOptionsFromCameraLngLatAltRotation(lngLat, altitude, bearing, pitch, roll?)` | You know the exact **camera position** (lng/lat/alt) and the orientation you want. | `lngLat: [lng, lat]`<br>`altitude: number (meters above sea level)`<br>`bearing: number (degrees)`<br>`pitch: number (degrees)`<br>`roll?: number (degrees, optional, v5.0+)` |
+| `calculateCameraOptionsFromTo(from, altitudeFrom, to, altitudeTo, bearing?, pitch?, roll?)` | You want the camera to **look at** a target point (like “fly from A to B”). | `from: [lng, lat]`<br>`altitudeFrom: number`<br>`to: [lng, lat]`<br>`altitudeTo: number`<br>`bearing?, pitch?, roll?` (optional) |
+
+Both return a plain object that matches the `CameraOptions` type:
+
+```ts
+type CameraOptions = {
+  center?: [number, number];
+  zoom?: number;
+  bearing?: number;
+  pitch?: number;
+  altitude?: number;   // v5.0+
+  roll?: number;       // v5.0+
+  // plus any of the usual MapLibre options (padding, duration, etc.)
+};
+```
+
+### 2.4. Apply the camera options
+
+```js
+// Example: place the camera at lon/lat/alt = (-122.42, 37.78, 500m)
+// bearing = 45°, pitch = 60°, roll = 0°
+const camOpts = map.calculateCameraOptionsFromCameraLngLatAltRotation(
+  [-122.42, 37.78],   // lng, lat
+  500,                // altitude in metres
+  45,                 // bearing (°)
+  60,                 // pitch (°)
+  0                   // roll (°) – optional
+);
+
+// Choose the transition you like:
+map.jumpTo(camOpts);          // instant
+// or
+map.easeTo({ ...camOpts, duration: 2000 }); // smooth
+// or
+map.flyTo({ ...camOpts, speed: 1.2 });       // “flight” animation
+```
+
+That’s it – the camera now sits exactly where you asked for it, with the same visual result you got from `setFreeCameraOptions` in Mapbox GL JS v2.
+
+---
+
+## 3. Full “before → after” code snippet
+
+### 3️⃣ Mapbox GL JS v2 (original)
+
+```js
+mapboxgl.accessToken = 'pk.eyJ...';
+const map = new mapboxgl.Map({
+  container: 'map',
+  style: 'mapbox://styles/mapbox/streets-v12',
+  center: [-122.42, 37.78],
+  zoom: 12,
+  pitch: 60,
+  bearing: 45,
+  antialias: true
+});
+
+map.on('load', () => {
+  map.setFog({ /* fog options */ });
+
+  // Free-camera placement (v2 API)
+  map.setFreeCameraOptions({
+    center: [-122.42, 37.78, 500], // lng, lat, altitude (m)
+    pitch: 60,
+    bearing: 45,
+    roll: 0
+  });
+});
+```
+
+### 🔁 MapLibre GL JS (v6-compatible)
+
+```js
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+
+// No access token needed
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/liberty', // any non-Mapbox style
+  center: [-122.42, 37.78],
+  zoom: 12,
+  pitch: 60,
+  bearing: 45,
+  // v5+ – put WebGL context flags inside canvasContextAttributes
+  canvasContextAttributes: {
+    antialias: true
+  }
+});
+
+map.on('load', () => {
+  // 1️⃣ Add sky (replaces fog)
+  map.setSky({
+    skyType: 'atmosphere',
+    skyAtmosphereSun: [0.0, 0.0],
+    skyAtmosphereSunIntensity: 15
+  });
+
+  // 2️⃣ (Optional) Add terrain if you want true altitude
+  map.addSource('terrain', {
+    type: 'raster-dem',
+    url: 'https://tiles.openfreemap.org/terrain/{z}/{x}/{y}.png',
+    tileSize: 256,
+    maxzoom: 14
+  });
+  map.setTerrain({ source: 'terrain', exaggeration: 1 });
+
+  // 3️⃣ Compute camera options
+  const camOpts = map.calculateCameraOptionsFromCameraLngLatAltRotation(
+    [-122.42, 37.78], // lng, lat
+    500,              // altitude (m)
+    45,               // bearing (°)
+    60,               // pitch (°)
+    0                 // roll (°) – optional
+  );
+
+  // 4️⃣ Apply – choose the transition you prefer
+  map.jumpTo(camOpts);               // instant
+  // map.easeTo({ ...camOpts, duration: 1500 });
+  // map.flyTo({ ...camOpts, speed: 1.2 });
+});
+```
+
+---
+
+## 4. Common pitfalls & how to debug them
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| **Map stays flat, altitude seems ignored** | No terrain source (`setTerrain`) or the style does not include a DEM. | Add a raster-DEM source (or a vector-DEM source) and call `map.setTerrain({source: 'my-dem'})`. |
+| **`map.setSky is not a function`** | Using a MapLibre version < v5.0.0. | Upgrade to at least v5.0.0 (v6 is current). |
+| **`calculateCameraOptionsFromCameraLngLatAltRotation is not a function`** | Same as above – older version. | Upgrade. |
+| **Camera jumps to the wrong place** | Altitude is interpreted as “meters above sea level” while your DEM uses a different vertical datum, or you passed altitude in feet. | Verify the DEM’s vertical reference (most are WGS-84 ellipsoidal meters). Convert units if needed. |
+| **`map.jumpTo` works but the view looks “inside the ground”** | Terrain exaggeration is too high or the altitude is too low. | Increase altitude or reduce `exaggeration`. |
+| **`map.setFog` error** | Still using the Mapbox fog call. | Remove it; use `setSky` as shown. |
+| **Controls (navigation, geolocate) look unstyled** | CSS class prefix still `mapboxgl-`. | Rename CSS selectors or import the MapLibre CSS (it already uses `maplibregl-`). |
+| **`map.loadImage` throws “callback not a function”** | You passed a callback; MapLibre v4+ returns a promise. | `const { data } = await map.loadImage(url);` |
+
+---
+
+## 5. Quick checklist for a clean migration (camera-focused)
+
+1. **Package & import** – `npm i maplibre-gl`; replace `import mapboxgl from 'mapbox-gl'` with `import * as maplibregl from 'maplibre-gl'`.
+2. **Namespace** – change every `mapboxgl` reference to `maplibregl`.
+3. **Remove `mapboxgl.accessToken`** – not needed.
+4. **Swap the style URL** – any `mapbox://…` must become a public or self-hosted style (e.g. OpenFreeMap, MapTiler, your own style JSON).
+5. **Add terrain (if you need altitude)** – `addSource('terrain', …)` + `setTerrain`.
+6. **Replace fog** – `setSky` (or omit if you don’t need a sky).
+7. **Replace free-camera calls** – use `calculateCameraOptionsFromCameraLngLatAltRotation` (or `calculateCameraOptionsFromTo`) + `jumpTo/easeTo/flyTo`.
+8. **Update any callbacks that became promises** (`loadImage`, cluster methods, RTL plugin, etc.).
+9. **",PASS,1.00,,All assertions passed,
+implicit — replacing specific Mapbox plugins after migration,skills/maplibre-mapbox-migration/SKILL.md,"I'm migrating from Mapbox GL JS to MapLibre. My app uses @mapbox/mapbox-gl-draw for drawing shapes and @mapbox/mapbox-gl-geocoder for the search box. What do I need to do about each of them?
+","Below is a **step-by-step migration checklist** for the two plugins you mentioned.  
+It follows the “Mapbox → MapLibre” guide, points out the exact changes you have to make, and gives ready-to-copy code snippets.
+
+---
+
+## 1️⃣ Quick “before → after” summary
+
+| Feature | Mapbox code (old) | MapLibre replacement (new) | What you must change |
+|---------|-------------------|----------------------------|----------------------|
+| **Drawing** (`@mapbox/mapbox-gl-draw`) | `new MapboxDraw({...})` | **Option A:** Keep the same package, but rename its CSS classes (`mapboxgl-* → maplibregl-*`). <br>**Option B:** Switch to **Terra Draw** (`terra-draw` + `terra-draw-maplibre-gl-adapter`). | 1. Install the new package (or keep the old one). <br>2. Update import path. <br>3. If you keep the old package, run a small “class-name shim” before creating the control. |
+| **Geocoder** (`@mapbox/mapbox-gl-geocoder`) | `new MapboxGeocoder({...})` | **Replace** with `@maplibre/maplibre-gl-geocoder` (same API) **and** point it at a non-Mapbox search service (e.g. Nominatim, Photon, MapTiler Geocoding). | 1. Install the MapLibre geocoder package. <br>2. Swap the import. <br>3. Remove the Mapbox access token. <br>4. Provide a new `api`/`url` option that matches the service you choose. |
+
+---
+
+## 2️⃣ Install the new packages
+
+```bash
+# If you want to keep the original draw package (just rename CSS)
+npm install @mapbox/mapbox-gl-draw   # already present, keep it
+
+# Recommended: Terra Draw (works with MapLibre out-of-the-box)
+npm install terra-draw terra-draw-maplibre-gl-adapter
+
+# Replace the geocoder
+npm uninstall @mapbox/mapbox-gl-geocoder   # optional, just to keep deps clean
+npm install @maplibre/maplibre-gl-geocoder
+```
+
+> **Tip:** If you are using a bundler that supports ESM only (MapLibre v6+), make sure you import the ESM entry points (`import ... from 'terra-draw'` etc.).  
+
+---
+
+## 3️⃣ Update your imports and CSS
+
+```javascript
+/* ------------------- DRAW ------------------- */
+// Option A – keep the original draw package
+import MapboxDraw from '@mapbox/mapbox-gl-draw';
+import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
+
+// Option B – switch to Terra Draw (recommended)
+import { TerraDraw } from 'terra-draw';
+import { MapLibreGlAdapter } from 'terra-draw-maplibre-gl-adapter';
+import 'terra-draw/dist/terra-draw.css';
+
+/* ------------------- GEOCODER ------------------- */
+import MapLibreGeocoder from '@maplibre/maplibre-gl-geocoder';
+import '@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css';
+```
+
+> **CSS class rename (Option A only)**  
+> If you keep the original `@mapbox/mapbox-gl-draw` you must change the CSS class prefixes that the library injects. Do it **once**, before you instantiate the control:
+
+```javascript
+// Run this before `new MapboxDraw()`
+document.querySelectorAll('[class*=""mapboxgl-""]').forEach(el => {
+  el.className = el.className.replace(/mapboxgl-/g, 'maplibregl-');
+});
+```
+
+> This shim fixes the toolbar styling and restores click handling that otherwise breaks because MapLibre’s internal CSS selectors look for `maplibregl-` prefixes.
+
+---
+
+## 4️⃣ Remove the Mapbox access token
+
+MapLibre does **not** use `mapboxgl.accessToken`. Delete any line that sets it:
+
+```diff
+- mapboxgl.accessToken = 'pk.eyJ...';
+```
+
+If you kept the old draw package, it does **not** need a token either, but the geocoder **does** (it contacts a service). You’ll replace that token with the one (if any) required by your new geocoding provider.
+
+---
+
+## 5️⃣ Initialise the map (quick reminder)
+
+```javascript
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/liberty', // any non-Mapbox style
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+```
+
+> **If you still have any `mapbox://` URLs** (style, sprite, glyphs, source URLs) replace them now – otherwise the map will stay blank.
+
+---
+
+## 6️⃣ Add the drawing control
+
+### Option A – Keep `@mapbox/mapbox-gl-draw`
+
+```javascript
+// After the CSS-class shim above
+const draw = new MapboxDraw({
+  displayControlsDefault: false,
+  controls: {
+    polygon: true,
+    line_string: true,
+    point: true,
+    trash: true
+  }
+});
+
+map.addControl(draw);
+```
+
+*What changed?*  
+Only the **CSS-class shim** (step 3) and the fact that you no longer need a Mapbox token.
+
+### Option B – Switch to Terra Draw (recommended)
+
+```javascript
+// Create the Terra Draw instance with the MapLibre adapter
+const terraDraw = new TerraDraw({
+  adapter: new MapLibreGlAdapter(map), // passes the MapLibre map instance
+  modes: [
+    // enable the modes you need – the same names as Mapbox Draw
+    'draw_polygon',
+    'draw_line_string',
+    'draw_point',
+    'modify',
+    'delete',
+    'select'
+  ]
+});
+
+terraDraw.start(); // adds UI and activates drawing
+```
+
+*What changed?*  
+
+| Mapbox Draw | Terra Draw |
+|-------------|------------|
+| `new MapboxDraw(options)` | `new TerraDraw({adapter, modes, ...})` |
+| UI is a built-in control (`map.addControl(draw)`) | UI is injected automatically by the adapter; you can also call `map.addControl(terraDraw.getControl())` if you want a toolbar. |
+| Uses `draw.getAll()`, `draw.deleteAll()`, etc. | Same method names (`terraDraw.getAll()`, `terraDraw.deleteAll()`) – the API is intentionally compatible. |
+
+> **Why Terra Draw?**  
+> * No CSS-class gymnastics.  
+> * Actively maintained for MapLibre.  
+> * Works with the new “sky”/“terrain” APIs out of the box.
+
+---
+
+## 7️⃣ Add the geocoder control
+
+### 7.1 Choose a backend service
+
+| Service | URL pattern (example) | Attribution requirement | Production-ready? |
+|---------|-----------------------|------------------------|-------------------|
+| **Nominatim** (OSM) | `https://nominatim.openstreetmap.org/search?format=json&q={query}` | Yes (OSM) | Public demo is rate-limited → self-host or use a paid provider for production |
+| **Photon** (Komoot) | `https://photon.komoot.io/api/?q={query}` | Yes (OSM) | Public demo OK for low traffic |
+| **MapTiler Geocoding** | `https://api.maptiler.com/geocoding/{query}.json?key=YOUR_KEY` | MapTiler attribution | Commercial SLA |
+| **OpenCage** | `https://api.opencagedata.com/geocode/v1/json?q={query}&key=YOUR_KEY` | OpenCage attribution | Commercial SLA |
+
+Pick one and note its **base URL** and any required **API key**.
+
+### 7.2 Initialise the MapLibre geocoder
+
+```javascript
+// Example using the public Nominatim endpoint (no key)
+const geocoder = new MapLibreGeocoder({
+  // The `api` option tells the control which endpoint to call.
+  // For Nominatim you can just set `url` – the control builds the query.
+  url: 'https://nominatim.openstreetmap.org/search',
+  // Optional: limit results, language, etc.
+  placeholder: 'Search places …',
+  // If you use a service that needs a key, add it here:
+  // params: { key: 'YOUR_KEY' }
+  // The control will append these params to every request.
+  // You can also set `flyTo: { maxZoom: 16 }` etc.
+  maplibregl: maplibregl // required for the control to work with MapLibre
+});
+
+map.addControl(geocoder);
+```
+
+**Key differences from the Mapbox version**
+
+| Mapbox (`@mapbox/mapbox-gl-geocoder`) | MapLibre (`@maplibre/maplibre-gl-geocoder`) |
+|--------------------------------------|--------------------------------------------|
+| `new MapboxGeocoder({ accessToken: 'pk…', ... })` | No `accessToken` field. Use `url`/`params` to point at your service. |
+| `geocoder.on('result', ...)` works the same | Identical event API (`result`, `clear`, `loading`) |
+| CSS class prefix `mapboxgl-` → `maplibregl-` | The package already ships the correct CSS. |
+
+If you prefer to keep the **exact same code** and only change the import, you can do:
+
+```javascript
+import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder'; // keep name for convenience
+// but replace the implementation with the MapLibre one:
+const Geocoder = MapLibreGeocoder; // alias
+```
+
+Just remember to **remove the `accessToken` option** and add the `url`/`params` for your chosen service.
+
+---
+
+## 8️⃣ Full minimal example (MapLibre + Terra Draw + Nominatim)
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>MapLibre + Terra Draw + Geocoder</title>
+  <link href=""https://unpkg.com/maplibre-gl@^6/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <link href=""https://unpkg.com/@maplibre/maplibre-gl-geocoder@^1/dist/maplibre-gl-geocoder.css"" rel=""stylesheet"" />
+  <link href=""https://unpkg.com/terra-draw@^1/dist/terra-draw.css"" rel=""stylesheet"" />
+  <style>
+    #map { position:absolute; top:0; bottom:0; width:100%; }
+  </style>
+</head>
+<body>
+<div id=""map""></div>
+
+<script type=""module"">
+  import * as maplibregl from 'https://unpkg.com/maplibre-gl@^6/dist/maplibre-gl.mjs';
+  import MapLibreGeocoder from 'https://unpkg.com/@maplibre/maplibre-gl-geocoder@^1/dist/maplibre-gl-geocoder.mjs';
+  import { TerraDraw } from 'https://unpkg.com/terra-draw@^1/dist/terra-draw.mjs';
+  import { MapLibreGlAdapter } from 'https://unpkg.com/terra-draw-maplibre-gl-adapter@^1/dist/terra-draw-maplibre-gl-adapter.mjs';
+
+  const map = new maplibreg",PASS,1.00,,All assertions passed,
+implicit — Mapbox callback code after migrating to latest MapLibre,skills/maplibre-mapbox-migration/SKILL.md,"I swapped mapbox-gl for the latest maplibre-gl in my app. Everything loads, but my marker icons are gone and the console says the callback passed to map.loadImage is not being called. My code is map.loadImage(url, (err, img) => { if (err) throw err; map.addImage('pin', img); }). What's wrong?
+","**What’s happening**
+
+`map.loadImage` changed in **MapLibre GL JS v4.0.0** (and later).  
+The method **no longer accepts a callback** – it now **returns a Promise** that resolves with an object `{data: ImageBitmap}` (or rejects with an error).  
+
+Because you’re still passing a callback, the promise is created but the callback is ignored, so:
+
+* the image never gets added → your custom marker icons disappear  
+* the console prints “callback passed to map.loadImage is not being called”
+
+Everything else (the map, style, sources, etc.) can stay the same; you just need to adapt the call to the new API.
+
+---
+
+## 1️⃣ Fix the `loadImage` call
+
+### Option A – `async/await` (most readable)
+
+```javascript
+// Make sure the map is fully loaded before you add images
+map.on('load', async () => {
+  try {
+    const { data: img } = await map.loadImage('https://example.com/pin.png');
+    // `img` is an ImageBitmap that MapLibre can use directly
+    map.addImage('pin', img);
+  } catch (err) {
+    console.error('Failed to load marker image:', err);
+  }
+});
+```
+
+### Option B – Promise `.then()`
+
+```javascript
+map.on('load', () => {
+  map.loadImage('https://example.com/pin.png')
+    .then(({ data }) => map.addImage('pin', data))
+    .catch(err => console.error('Failed to load marker image:', err));
+});
+```
+
+### Option C – Wrap the old style (if you really want a callback)
+
+```javascript
+function loadImageCallback(url, cb) {
+  map.loadImage(url)
+    .then(({ data }) => cb(null, data))
+    .catch(cb);
+}
+
+// usage
+map.on('load', () => {
+  loadImageCallback('https://example.com/pin.png', (err, img) => {
+    if (err) throw err;
+    map.addImage('pin', img);
+  });
+});
+```
+
+> **Tip:** If you have many images to load, `Promise.all` is handy:
+
+```javascript
+const icons = [
+  { id: 'pin',   url: '/icons/pin.png' },
+  { id: 'star',  url: '/icons/star.png' },
+  // …
+];
+
+map.on('load', async () => {
+  try {
+    const loads = icons.map(i => map.loadImage(i.url).then(r => ({ id: i.id, img: r.data })));
+    const results = await Promise.all(loads);
+    results.forEach(({ id, img }) => map.addImage(id, img));
+  } catch (e) {
+    console.error(e);
+  }
+});
+```
+
+---
+
+## 2️⃣ Verify the style & sprite handling
+
+Even after fixing `loadImage`, a blank icon can still happen if the **style’s `sprite` or `glyphs` URLs still point to Mapbox (`mapbox://…`)**.  
+
+* **Check your style JSON** (or the URL you passed to `new maplibregl.Map({ style: … })`).  
+* Look for keys `sprite` and `glyphs`. They must be absolute HTTP(S) URLs that serve a sprite sheet (`*.png`) and a JSON index (`*.json`), **or you can omit them entirely if you only use `addImage`-based icons**.  
+
+If you’re using a custom style that you exported from Mapbox Studio, you’ll need to:
+
+1. **Replace every `mapbox://` source URL** with a URL that points to a non-Mapbox tile source (e.g., OpenStreetMap vector tiles, PMTiles, etc.).  
+2. **Replace the `sprite` URL** with a URL that serves your own sprite sheet (or delete the key if you don’t need it).  
+3. **Replace the `glyphs` URL** with a public glyph service (e.g., `https://fonts.openmaptiles.org/{fontstack}/{range}.pbf`) or host your own.
+
+You can validate the final style with the CLI:
+
+```bash
+npm i -D @maplibre/maplibre-gl-style-spec
+npx gl-style-validate style.json
+```
+
+If the validator reports any `mapbox://` references, change them before re-loading the map.
+
+---
+
+## 3️⃣ Full minimal example (everything together)
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>MapLibre – custom marker</title>
+  <link href=""https://unpkg.com/maplibre-gl@^6.0.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <style>
+    #map { position:absolute; top:0; bottom:0; width:100%; }
+  </style>
+</head>
+<body>
+<div id=""map""></div>
+
+<script type=""module"">
+  import * as maplibregl from 'https://unpkg.com/maplibre-gl@^6.0.0/dist/maplibre-gl.mjs';
+
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://tiles.openfreemap.org/styles/liberty', // any non-Mapbox style
+    center: [-122.42, 37.78],
+    zoom: 12
+  });
+
+  // Add navigation controls (optional)
+  map.addControl(new maplibregl.NavigationControl());
+
+  // Wait for the style to finish loading
+  map.on('load', async () => {
+    try {
+      const { data: pinImg } = await map.loadImage('https://example.com/pin.png');
+      map.addImage('pin', pinImg);
+
+      // Now add a marker that uses the custom image
+      new maplibregl.Marker({ element: createMarkerElement('pin') })
+        .setLngLat([-122.42, 37.78])
+        .addTo(map);
+    } catch (e) {
+      console.error('Could not load custom icon:', e);
+    }
+  });
+
+  // Helper: create a DOM element that references the added image
+  function createMarkerElement(imageId) {
+    const el = document.createElement('div');
+    el.style.width = '32px';
+    el.style.height = '32px';
+    el.style.backgroundImage = `url(${map.getStyle().sprite}/${imageId}.png)`;
+    // If you prefer the built-in `Marker({icon: 'pin'})` style, you can also
+    // use `new maplibregl.Marker({icon: 'pin'})` in newer versions.
+    return el;
+  }
+</script>
+</body>
+</html>
+```
+
+> **Why the helper?**  
+> `new maplibregl.Marker({icon: 'pin'})` works only when the style’s `sprite` already contains an entry named `pin`. Since we added the image at runtime with `addImage`, we either (a) reference it via a custom DOM element (as above) or (b) use the newer `Marker({element: …})` pattern. Both approaches display the icon correctly.
+
+---
+
+## 4️⃣ Quick checklist for “marker icons are gone”
+
+| ✅ Check | What to do |
+|--------|------------|
+| **`map.loadImage` uses a Promise** | Replace callback with `await` / `.then()` (see §1). |
+| **Map is fully loaded before `addImage`** | Call inside `map.on('load', …)` or after `map.isStyleLoaded()`. |
+| **Style does not contain `mapbox://` sprite/glyph URLs** | Edit the style JSON; replace with HTTP URLs or remove the keys. |
+| **`addImage` succeeded (no error in console)** | If you still see a warning like “Image with id `pin` already exists”, you may be adding it twice – guard with `if (!map.hasImage('pin')) …`. |
+| **Marker creation uses the right image id** | `new maplibregl.Marker({icon: 'pin'})` works only if the style’s sprite includes `pin`. If you added the image at runtime, use a custom element or `Marker({element: …})`. |
+| **CORS / 404 on the image URL** | Open the image URL directly in the browser; it must return a PNG (or SVG) with `Access-Control-Allow-Origin:*` or be same-origin. |
+
+If after these steps the icons are still missing, open the browser dev-tools **Network** tab and verify that the image request succeeds (status 200) and that the response’s `Content-Type` is `image/png` (or `image/svg+xml`). A 401/403 usually means you’re still hitting a Mapbox-hosted URL that requires a token.
+
+---
+
+## 5️⃣ Related migration notes (in case you hit other Mapbox-only APIs)
+
+| Mapbox-only API you might have used | MapLibre equivalent / fix |
+|------------------------------------|---------------------------|
+| `map.setFog(...)`                  | `map.setSky(...)` (v4.5+) |
+| `map.getFreeCameraOptions()` / `setFreeCameraOptions()` | `map.calculateCameraOptionsFromCameraLngLatAltRotation(...)` → `jumpTo/easeTo/flyTo` |
+| `map.loadImage(url, cb)`           | Returns a **Promise** – use `await` or `.then()` |
+| `map.addControl(new mapboxgl.Geocoder(...))` | Use `@maplibre/maplibre-gl-geocoder` (or any other open geocoder) |
+| `@mapbox/mapbox-gl-draw`           | Keep it **but rename CSS classes** (`mapboxgl-` → `maplibregl-`) **or** switch to **Terra Draw** (`terra-draw` + `terra-draw-maplibre-gl-adapter`) |
+| `@mapbox/mapbox-gl-compare`        | Replace with `@maplibre/maplibre-gl-compare` |
+
+---
+
+## TL;DR
+
+1. **`map.loadImage` → Promise** – use `await map.loadImage(url)` (or `.then`).  
+2. Call it **after the `load` event** (or after `map.isStyleLoaded()`).  
+3. Ensure your **style JSON has no `mapbox://` sprite/glyph URLs**.  
+4. Add the image with `map.addImage('pin', img)` and then create the marker (either via `Marker({icon: 'pin'})` if the sprite contains it, or via a custom DOM element).  
+
+Once those three things are in place, your custom marker icons will appear again. Happy mapping! 🚀",PASS,1.00,,All assertions passed,
+implicit — Mapbox v2 map options and chained listeners on latest MapLibre,skills/maplibre-mapbox-migration/SKILL.md,"I'm moving a Mapbox GL JS v2 app to the latest maplibre-gl. My Map constructor passes preserveDrawingBuffer: true and antialias: true, and I chain map.on('load', a).on('click', b). Anything I should change?
+","Below are the two things you asked about, plus a quick “check-list” of the other migration steps that usually bite people when they move a **Mapbox GL JS v2** map to the **latest maplibre-gl** (v6 at the time of writing).
+
+---
+
+## 1️⃣ `preserveDrawingBuffer` & `antialias` – where they belong now
+
+In Mapbox GL JS v2 you could pass those flags directly in the `Map` options object:
+
+```js
+new mapboxgl.Map({
+  container: 'map',
+  style: 'mapbox://styles/...',   // (will be replaced later)
+  preserveDrawingBuffer: true,
+  antialias: true,
+  // …
+});
+```
+
+**MapLibre v5+ moved all WebGL context attributes under a single `canvasContextAttributes` object.**  
+If you keep the old top-level keys they are silently ignored, which is why the map may render without the expected anti-aliasing or the canvas may not be exportable with `map.getCanvas().toDataURL()`.
+
+### Updated constructor
+
+```js
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+
+const map = new maplibregl.Map({
+  container: 'map',
+  // 👉 your style URL (see step 3 of the migration guide)
+  style: 'https://tiles.openfreemap.org/styles/liberty',
+  // 👇 put the flags inside canvasContextAttributes
+  canvasContextAttributes: {
+    preserveDrawingBuffer: true, // needed for screenshots, PDF export, etc.
+    antialias: true              // smoother lines / polygons
+  },
+
+  // any other options you already use (center, zoom, etc.)
+  center: [-122.42, 37.78],
+  zoom: 12
+});
+```
+
+> **Why the change?**  
+> MapLibre now builds the WebGL context in a single place (`canvas.getContext('webgl2', canvasContextAttributes)`). The wrapper object makes it clear which options affect the canvas and which affect the Map API itself.
+
+---
+
+## 2️⃣ Chaining `map.on()` calls – no longer works
+
+In Mapbox GL JS the `on()` method returned the map instance, so you could write:
+
+```js
+map.on('load', onLoad)
+   .on('click', onClick);
+```
+
+**Since MapLibre v5.0.0** `on()` returns a **subscription object** (the value you can later call `.remove()` on). Because of that the return value is **not** the map, so the chain breaks and the second listener never registers.
+
+### Fix – call `on()` separately (or store the subscription if you need to remove it later)
+
+```js
+// Register listeners one-by-one
+map.on('load', onLoad);
+map.on('click', onClick);
+
+// If you want to be able to remove them later:
+const loadSub   = map.on('load', onLoad);
+const clickSub  = map.on('click', onClick);
+
+// later …
+loadSub.remove();
+clickSub.remove();
+```
+
+> **Tip:** If you like the “fluent” style, you can wrap it yourself:
+
+```js
+function on(map, ...args) {
+  map.on(...args);
+  return map;
+}
+on(map, 'load', onLoad)
+  .on('click', onClick);   // works because our helper returns the map again
+```
+
+But the simplest and most future-proof approach is the explicit calls shown above.
+
+---
+
+## Quick “Did you miss anything else?” Checklist
+
+| What you have | What to change for MapLibre |
+|---------------|-----------------------------|
+| **Package & import** | `npm uninstall mapbox-gl && npm install maplibre-gl`  <br>```js import * as maplibregl from 'maplibre-gl';``` |
+| **Namespace** | Replace every `mapboxgl` with `maplibregl` (including CSS class prefixes `mapboxgl-` → `maplibregl-`). |
+| **Access token** | Remove `mapboxgl.accessToken = '…'`. MapLibre does **not** need a token. |
+| **Style URL** | `style: 'mapbox://…'` → a non-Mapbox style (e.g. OpenFreeMap, your own TileJSON, or a style you exported from Mapbox Studio and rewired to a public tile source). |
+| **Callbacks → Promises** | `map.loadImage(url, cb)` → `const {data} = await map.loadImage(url)`; same for `GeoJSONSource` cluster methods, `setRTLTextPlugin`, etc. |
+| **v2-only APIs** | `map.setFog()` → `map.setSky()` (or use terrain rendering). <br> `map.getFreeCameraOptions()/setFreeCameraOptions()` → `map.calculateCameraOptionsFromCameraLngLatAltRotation(... )` + `jumpTo/easeTo/flyTo`. |
+| **Plugins** | Replace Mapbox-only plugins (geocoder, directions, draw, compare) with their MapLibre equivalents (`@maplibre/maplibre-gl-geocoder`, `@maplibre/maplibre-gl-directions`, `terra-draw` + adapter, `@maplibre/maplibre-gl-compare`). |
+| **WebGL2 requirement** | MapLibre v6 requires WebGL2. If you need to support older browsers, you must polyfill or fall back to an older MapLibre version (v5.x). |
+| **Other breaking changes** | * Chained `on()` (fixed above). <br> * `antialias`, `preserveDrawingBuffer`, `failIfMajorPerformanceCaveat` → `canvasContextAttributes`. <br> * `JSON.parse(feature.properties.x)` – nested properties are now real objects, so parsing throws. <br> * `zoomLevelsToOverscale` behavior changed – set to `undefined` if you need the old overscaling. |
+
+---
+
+## Minimal working example (Mapbox → MapLibre)
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>MapLibre migration demo</title>
+  <link href=""https://unpkg.com/maplibre-gl@^6.0.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <style>
+    #map { position:absolute; top:0; bottom:0; width:100%; }
+  </style>
+</head>
+<body>
+<div id=""map""></div>
+
+<script type=""module"">
+  import * as maplibregl from 'https://unpkg.com/maplibre-gl@^6.0.0/dist/maplibre-gl.mjs';
+
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://tiles.openfreemap.org/styles/liberty',
+    center: [-122.42, 37.78],
+    zoom: 12,
+    canvasContextAttributes: {
+      preserveDrawingBuffer: true,
+      antialias: true
+    }
+  });
+
+  // listeners – separate calls
+  map.on('load', () => console.log('map loaded'));
+  map.on('click', e => console.log('clicked at', e.lngLat));
+</script>
+</body>
+</html>
+```
+
+Run the snippet (or copy it into a local file) and you should see a fully functional map with the same drawing-buffer and anti-aliasing behavior you had in Mapbox GL JS v2.
+
+---
+
+### TL;DR for your two points
+
+| Issue | What to do |
+|-------|------------|
+| `preserveDrawingBuffer` / `antialias` not taking effect | Move them into `canvasContextAttributes` inside the `Map` options. |
+| `map.on(...).on(...)` chain broken | Call `map.on()` separately (or store the returned subscription if you need to remove it later). |
+
+If you run into any other Mapbox-specific calls (e.g., `setFog`, `setFreeCameraOptions`, Mapbox-only plugins, or `mapbox://` style URLs) just let me know and I can walk you through the exact replacements. Happy mapping!",PASS,1.00,,All assertions passed,
+negative — adding a geocoder to an existing Mapbox GL JS app,skills/maplibre-mapbox-migration/SKILL.md,"I use Mapbox GL JS v2 and want to add a geocoder search box to my map. What are my options?
+","Below is a quick-reference guide that shows **all the practical ways you can add a search-box (geocoder) to a Mapbox GL JS v2 map**, together with the trade-offs you’ll need to consider (cost, rate-limits, attribution, ease of integration, and what to do if you later migrate to MapLibre).
+
+---
+
+## 1️⃣ The “official” Mapbox way  
+
+| Component | What it does | How you add it | When you’d use it |
+|-----------|--------------|----------------|-------------------|
+| **Mapbox Geocoding API** (REST endpoint) | Turns a free-form address / place name into one or more `Feature` objects (coordinates, bbox, relevance, etc.) | You call the HTTP endpoint yourself (or let a UI component do it). Requires a **Mapbox access token** and you must obey the [Mapbox Terms of Service & rate limits](https://www.mapbox.com/legal/tos/). | You already have a Mapbox token, you want the highest-quality results for the world, and you’re comfortable with the commercial licensing. |
+| **@mapbox/mapbox-gl-geocoder** (UI control) | A ready-made search box that talks to the Geocoding API, adds a marker, fires `result` events, and handles keyboard navigation. | ```bash npm i @mapbox/mapbox-gl-geocoder```<br>```js import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder';```<br>```js const geocoder = new MapboxGeocoder({ accessToken: MAPBOX_TOKEN, mapboxgl: mapboxgl }); map.addControl(geocoder);``` | Fastest way to get a polished search box with minimal code. Works out-of-the-box with Mapbox GL JS v2. |
+
+**Pros**
+
+* High-quality, globally-consistent results (address, POI, reverse-geocode).
+* Built-in UI (autocomplete, keyboard shortcuts, clear button, result list).
+* Handles rate-limiting, caching, and token injection for you.
+* Returns full GeoJSON `Feature`s that you can feed straight into `map.addSource` / `map.addLayer`.
+
+**Cons**
+
+* Tied to a **Mapbox access token** (commercial usage, billing, quota).
+* If you ever want to move off Mapbox (e.g., to MapLibre), you’ll have to replace the control or re-configure it.
+
+---
+
+## 2️⃣ Open-source / free geocoding services (no Mapbox token)
+
+If you don’t want a Mapbox token—or you’re already planning to migrate to MapLibre—pick one of the services below and pair it with a UI control that can talk to any HTTP geocoder.
+
+| Service | Public endpoint (demo) | License / Usage limits | Typical quality | How to call it |
+|---------|------------------------|------------------------|-----------------|----------------|
+| **Nominatim** (OpenStreetMap) | `https://nominatim.openstreetmap.org/search?format=geojson&q=…` | Free for low-volume, must include OSM attribution. Public instance **not** for production; self-host for heavy use. | Good for address search, weaker on POI ranking. | `fetch(url).then(r=>r.json())` |
+| **Photon** (Komoot) | `https://photon.komoot.io/api/?q=…` | Free, rate-limited (≈ 1 req/s). Requires OSM attribution. | Fast, decent POI results. | Same as above |
+| **Pelias** (Mapzen/Geocode.earth) | `https://api.geocode.earth/v1/autocomplete?text=…&api_key=…` | Free tier (≈ 2 k req/day) + paid plans. | Very good relevance, multilingual. | Same as above |
+| **MapTiler Geocoding** | `https://api.maptiler.com/geocoding/{query}.json?key=…` | Free tier (up to 100 k req/mo). Commercial plans available. | Comparable to Mapbox, uses OSM data. | Same as above |
+| **OpenCage** | `https://api.opencagedata.com/geocode/v1/json?q=…&key=…` | Free tier (2 500 req/day). | Good global coverage, includes OSM + other data sources. | Same as above |
+| **Here, TomTom, Bing, Google** | Proprietary APIs (paid) | Commercial licences. | Varies. | Same pattern (fetch + API key). |
+
+### 2A️⃣ UI Controls that work with any geocoder
+
+| Control | Works with Mapbox GL JS v2? | How to point it at a custom endpoint |
+|---------|----------------------------|--------------------------------------|
+| **@mapbox/mapbox-gl-geocoder** (the same control you use with Mapbox) | ✅ Yes – it’s just a UI widget. | Pass a custom `fetch` function via the `forwardGeocode` option (or set `geocoder` to an object that implements the same `geocode` method). Example below. |
+| **@maplibre/maplibre-gl-geocoder** | ✅ Works with Mapbox GL JS v2 as well (it only needs `mapboxgl` for the map reference). | Same `forwardGeocode` hook. |
+| **Algolia Places** (now deprecated) | ❌ Not maintained; use only for legacy projects. |
+| **Custom HTML + fetch** | ✅ Anything | Build your own `<input>` + dropdown, call the service, and on selection call `map.flyTo({center: [lng, lat]})`. |
+
+#### Example: Using the official UI with Nominatim
+
+```html
+<link
+  href=""https://api.mapbox.com/mapbox-gl-js/v2.15.0/mapbox-gl.css""
+  rel=""stylesheet""
+/>
+<link
+  href=""https://unpkg.com/@mapbox/mapbox-gl-geocoder@4.7.2/dist/mapbox-gl-geocoder.css""
+  rel=""stylesheet""
+/>
+<script src=""https://api.mapbox.com/mapbox-gl-js/v2.15.0/mapbox-gl.js""></script>
+<script src=""https://unpkg.com/@mapbox/mapbox-gl-geocoder@4.7.2/dist/mapbox-gl-geocoder.min.js""></script>
+
+<div id=""map"" style=""width:100%;height:400px;""></div>
+<script>
+  // 1️⃣ Initialise the map (any style you like)
+  const map = new mapboxgl.Map({
+    container: 'map',
+    style: 'mapbox://styles/mapbox/streets-v12', // or any other style
+    center: [-122.42, 37.78],
+    zoom: 12
+  });
+
+  // 2️⃣ Create a geocoder that talks to Nominatim
+  const nominatimGeocoder = new MapboxGeocoder({
+    // No accessToken needed because we’ll override the request
+    accessToken: '', // keep the property, but empty
+    mapboxgl: mapboxgl,
+    placeholder: 'Search (Nominatim)…',
+    // The function receives the user’s query string and must return a Promise
+    // that resolves to a GeoJSON FeatureCollection in the same shape Mapbox expects.
+    forwardGeocode: async (query) => {
+      const url = new URL('https://nominatim.openstreetmap.org/search');
+      url.search = new URLSearchParams({
+        q: query,
+        format: 'geojson',
+        addressdetails: 1,
+        limit: 5
+      });
+      const response = await fetch(url, {
+        headers: { 'Accept-Language': 'en' } // optional
+      });
+      const data = await response.json();
+
+      // Nominatim already returns GeoJSON, but we need to massage the properties
+      // to match what the UI expects (e.g., a `place_name` string).
+      data.features = data.features.map(f => ({
+        ...f,
+        place_name: f.properties.display_name,
+        // optionally add a `text` property for the main label
+        text: f.properties.name || f.properties.display_name.split(',')[0]
+      }));
+      return data;
+    },
+    // Optional: you can also implement reverseGeocode if you need it.
+    // reverseGeocode: async (result) => { … }
+  });
+
+  // 3️⃣ Add the control to the map
+  map.addControl(nominatimGeocoder, 'top-left');
+
+  // 4️⃣ (Optional) Show a marker for the selected result
+  const marker = new mapboxgl.Marker({ color: '#ff6600' });
+  nominatimGeocoder.on('result', (e) => {
+    const { center } = e.result; // [lng, lat]
+    marker.setLngLat(center).addTo(map);
+  });
+</script>
+```
+
+**Key points in the snippet**
+
+* The `forwardGeocode` hook completely replaces the default call to the Mapbox Geocoding API.
+* The returned GeoJSON must contain a `place_name` (used for the dropdown label) and a `center` array.
+* No `accessToken` is required, but the property must still exist (empty string works).
+
+---
+
+## 3️⃣ “Roll-your-own” UI (no external control)
+
+If you want total control over the look-and-feel, you can:
+
+1. **Create a plain `<input>`** (or use a UI library like React-Select, Vue-Select, etc.).
+2. **Debounce** the user’s keystrokes (e.g., 300 ms) and call any geocoder endpoint with `fetch`.
+3. **Render the suggestions** in a dropdown you build yourself.
+4. **On selection**, call `map.flyTo({center: [lng, lat], zoom: 14})` or add a marker.
+
+*Pros*: Full styling freedom, can combine multiple services (e.g., Nominatim for addresses + a custom POI index).  
+*Cons*: More code to maintain, you must handle keyboard navigation, accessibility, and rate-limiting yourself.
+
+**Minimal vanilla-JS example**
+
+```html
+<input id=""search"" placeholder=""Search…"" style=""position:absolute;top:10px;left:10px;z-index:1;padding:5px;"">
+<div id=""results"" style=""position:absolute;top:40px;left:10px;background:#fff;z-index:1;""></div>
+
+<script>
+  const map = new mapboxgl.Map({ /* … same as before … */ });
+
+  const input = document.getElementById('search');
+  const resultsDiv = document.getElementById('results');
+  let abortController = null;
+
+  input.addEventListener('input', debounce(async (e) => {
+    const query = e.target.value.trim();
+    if (!query) { resultsDiv.innerHTML = ''; return; }
+
+    // Cancel previous request if still pending
+    if (abortController) abortController.abort();
+    abortController = new AbortController();
+
+    const url = new URL('https://photon.komoot.io/api/');
+    url.search = new URLSearch",PASS,1.00,,All assertions passed,
