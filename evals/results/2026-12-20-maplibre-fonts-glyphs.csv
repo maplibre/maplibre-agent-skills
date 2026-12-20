@@ -1,0 +1,1288 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+"explicit — omitted glyphs field, text renders in wrong font",skills/maplibre-fonts-glyphs/SKILL.md,"My MapLibre GL JS stylesheet has no `glyphs` property set at all, and my symbol layers have `text-font` set to a font name. Text labels are showing up, but in a generic font, not the one I specified. Is this a bug I need to fix, or expected behavior? What's actually happening?","### Short answer  
+**It’s not a bug.**  
+When a style **doesn’t have a `glyphs` URL**, MapLibre GL JS falls back to its *local-font mode* (added in v5.11).  
+Each `text-font` entry is treated exactly like a CSS `font-family` list:
+
+1. **If the browser already has a system font with that name** → it is used.  
+2. **If you have supplied a web-font with `@font-face` (or `font-faces` in the style)** → the browser loads that file and uses it.  
+3. **If the name can’t be resolved** → the browser falls back to its generic default (usually “sans-serif” or “system-ui”), which is why you see a “generic” font.
+
+So the map is working as designed; the only thing missing is the actual font file that matches the name you put in `text-font`.
+
+---
+
+## What’s really happening under the hood
+
+| Step | Description |
+|------|-------------|
+| **Style parsing** | MapLibre reads the style. No `glyphs` field → it knows it must use the *local-font fallback* path. |
+| **Layer evaluation** | For each symbol layer, it reads `text-font: [""My Fancy Font"", ""sans-serif""]`. This is now a **CSS-style font stack**. |
+| **Font resolution** | The browser (or the native HarfBuzz engine) tries to resolve “My Fancy Font”. |
+| • If a matching **system font** exists → it is used. <br>• If a **web-font** has been declared with that exact family name → the browser fetches the file and uses it. <br>• If neither → the next name in the stack is tried, eventually ending at the generic fallback. |
+| **Glyph rendering** | Once a font is resolved, MapLibre draws the text with TinySDF (an on-device signed-distance-field generator). No `.pbf` glyph files are ever requested. |
+| **Result** | Text appears, but in whatever font the browser could actually resolve – often a generic “sans-serif”. |
+
+Because the rendering is done locally, **no network request for glyph PBFs is made**, and the map never fails or goes invisible. This is the intended “offline-friendly” behavior introduced in GL JS 5.11.
+
+---
+
+## How to get the exact font you want
+
+### 1. Load the font as a web-font (the most common approach)
+
+```html
+<link rel=""preload"" href=""https://example.com/fonts/MyFancyFont.woff2""
+      as=""font"" type=""font/woff2"" crossorigin>
+<style>
+@font-face {
+  font-family: ""My Fancy Font"";          /* must match the name in text-font */
+  src: url(""https://example.com/fonts/MyFancyFont.woff2"") format(""woff2"");
+  font-weight: normal;
+  font-style: normal;
+}
+</style>
+```
+
+*Make sure the `font-family` string **exactly** matches the entry in `text-font`.*  
+If you have multiple weights or styles, declare each with the appropriate `font-weight`/`font-style` and add them to the same family name.
+
+### 2. (Optional) Declare the same mapping in the style’s `font-faces`
+
+If you want the mapping to be part of the style JSON (so it works for both GL JS and MapLibre Native, and can be changed at runtime with `map.setFontFaces()`), add a `font-faces` block:
+
+```json
+{
+  ""version"": 8,
+  ""glyphs"": null,                     // or simply omit the property
+  ""font-faces"": {
+    ""My Fancy Font"": [
+      {
+        ""url"": ""https://example.com/fonts/MyFancyFont.woff2"",
+        ""unicode-range"": [""U+0000-FFFF""]   // optional; defaults to whole Unicode
+      }
+    ]
+  },
+  ""layers"": [
+    {
+      ""id"": ""place-labels"",
+      ""type"": ""symbol"",
+      ""layout"": {
+        ""text-field"": [""get"", ""name""],
+        ""text-font"": [""My Fancy Font"", ""sans-serif""]
+      }
+    }
+  ]
+}
+```
+
+*Notes*  
+
+* The `url` must be reachable **by the browser** (CORS-enabled, same-origin or with proper `Access-Control-Allow-Origin`).  
+* `unicode-range` can be omitted if the font covers all characters you need; you can also limit it to specific scripts (e.g. CJK, Devanagari) to avoid unnecessary downloads.  
+* In GL JS you can also set it at runtime:
+
+```js
+map.setFontFaces({
+  ""My Fancy Font"": [
+    { url: ""https://example.com/fonts/MyFancyFont.woff2"" }
+  ]
+});
+```
+
+### 3. Verify the font is actually being used
+
+*Open the browser’s dev-tools → Elements → Computed → `font-family`* on a label element (you can inspect a label by right-click → “Inspect”). It should show `""My Fancy Font""` as the first entry.
+
+You can also watch the network tab: you should see the `.woff2` (or `.ttf/.otf`) request once, and **no** requests for `.../{fontstack}/{range}.pbf`.
+
+### 4. Common pitfalls
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| Generic font still appears after adding `@font-face` | Font family name mismatch (extra spaces, case-sensitivity) | Ensure the string in `text-font` **exactly** matches the `font-family` in `@font-face` (including capitalization). |
+| No network request for the font file | The `@font-face` rule is not being applied (e.g., CSS file not loaded, CORS blocked) | Check the console for CORS errors; add `crossorigin=""anonymous""` to the `<link>` or configure the server to send `Access-Control-Allow-Origin:*`. |
+| Font loads but glyphs look wrong / missing diacritics | Using a font that doesn’t contain those code points | Use a font that covers the needed Unicode range (e.g., Noto Sans Devanagari for Hindi). |
+| You want the same style to work on MapLibre Native | Native does **not** support omitting `glyphs` yet (open issue #165) | Provide a `glyphs` URL (you can point it at a local server that serves empty PBFs) **and** use `font-faces` to supply the actual font files. Native will read `font-faces` and shape the text correctly. |
+
+---
+
+## When you *might* still want a `glyphs` URL
+
+* **Older GL JS versions (< 5.11)** – they require a `glyphs` URL; otherwise the map will fail to render any text.  
+* **MapLibre Native** – currently still expects a `glyphs` URL (the issue is open). If you need to support Native, keep a `glyphs` field pointing at a server that serves the standard Noto glyph PBFs (or any other set) and rely on `font-faces` for the actual font files.  
+* **Performance-critical large-scale deployments** – serving pre-generated SDF glyphs can be faster for Latin scripts when you have a high-traffic CDN, but for most apps the local-font path is perfectly fine and avoids the extra network round-trips.
+
+---
+
+## TL;DR checklist
+
+1. **No `glyphs` → local-font mode** (expected).  
+2. **Make sure the font you name in `text-font` is actually available** to the browser:  
+   - Load it with `@font-face` **or** declare it in the style’s `font-faces`.  
+3. **Match the family name exactly** (including case and spacing).  
+4. **Check the dev-tools network/computed style** to confirm the font file is fetched and used.  
+5. If you need the same style to run on MapLibre Native, keep a `glyphs` URL and still use `font-faces` for the actual font files.
+
+Once the font is correctly supplied, the labels will render in the exact typeface you specified, and the generic fallback will disappear. No bug to fix—just a missing font resource.",PASS,1.00,,All assertions passed,
+"implicit — offline/local fonts on MapLibre Native, not GL JS",skills/maplibre-fonts-glyphs/SKILL.md,I'm building an offline map app with MapLibre Native on Android and want labels to render in local device fonts without running a glyphs server. What's the right way to configure this?,"Below is a **step-by-step recipe** for an Android MapLibre Native app that works completely offline and draws all label text from fonts that live on the device (no remote `glyphs` server).  
+It follows the rules laid out in the *maplibre-fonts-glyphs* skill and works with the current stable native SDK (≥ v11.13.0 for Android).
+
+---
+
+## 1. Overview of the native rendering pipeline
+
+| What the style asks for | What the native SDK does when you **omit a glyphs server** |
+|--------------------------|------------------------------------------------------------|
+| `glyphs` URL → `{fontstack}/{range}.pbf` | **Native still expects a URL**, but you can point it at a location that never makes a network request (e.g. an `asset://` URL that resolves to an empty folder). The SDK will then fall back to the **`font-faces`** table and draw everything with the local font files you ship. |
+| `text-font` list | Each name is looked up in the `font-faces` table. If a matching entry exists, the SDK loads that font file from the device and uses it for **all code-points that fall inside the entry’s `unicode-range`**. |
+| Complex scripts (Arabic, Devanagari, etc.) | Since Android 11.13.0 the native SDK uses **Harfbuzz shaping** automatically when a matching `font-faces` entry is present. No RTL plugin is needed. |
+| CJK ideographs | Handled by the **`localIdeographFontFamily`** map option (see § 4). No glyph PBFs are required. |
+
+> **Bottom line:**  
+> *You never need to generate or host SDF glyph PBFs* if you provide the needed font files through `font-faces` and point `glyphs` at a harmless placeholder.
+
+---
+
+## 2. Bundle the font files you need
+
+1. **Pick the fonts** you want to use. For a world-wide map the safest choice is the Noto family (free, covers almost every script).  
+   * Example set for a typical global map:  
+
+   | Font name (used in `text-font`) | File you ship | Unicode ranges you care about |
+   |--------------------------------|---------------|------------------------------|
+   | `Noto Sans Regular`            | `NotoSans-Regular.ttf` | `U+0000-00FF` (Latin, Greek, Cyrillic) |
+   | `Noto Sans Arabic`             | `NotoSansArabic-Regular.ttf` | `U+0600-06FF` |
+   | `Noto Sans Devanagari`         | `NotoSansDevanagari-Regular.ttf` | `U+0900-097F` |
+   | `Noto Sans CJK SC`             | `NotoSansCJKsc-Regular.otf` | `U+4E00-9FFF`, `U+3400-4DBF`, `U+20000-2A6DF` … (all CJK blocks) |
+
+2. **Add the files to your Android project** under `src/main/assets/fonts/`.  
+   The folder structure can be flat; the SDK only cares about the URL you give it later.
+
+   ```
+   app/
+   └─ src/
+      └─ main/
+         └─ assets/
+            └─ fonts/
+               ├─ NotoSans-Regular.ttf
+               ├─ NotoSansArabic-Regular.ttf
+               ├─ NotoSansDevanagari-Regular.ttf
+               └─ NotoSansCJKsc-Regular.otf
+   ```
+
+3. **(Optional) Reduce size** – if you only need a subset of a font, you can create a “subset” TTF/OTF with tools like `pyftsubset` or FontForge. The `unicode-range` entries in the style will still work; the file just contains fewer glyphs.
+
+---
+
+## 3. Create (or edit) the style JSON
+
+### 3.1. `glyphs` placeholder
+
+```json
+{
+  ""glyphs"": ""asset://fonts/{fontstack}/{range}.pbf"",
+  ...
+}
+```
+
+*Why this works*  
+`asset://` is a built-in scheme that MapLibre Native resolves against the app’s `assets/` folder. Because we are **not putting any `.pbf` files there**, every request will simply return “file not found”. The SDK treats that as a *non-fatal* miss and continues with the `font-faces` fallback.
+
+> **Do not omit the `glyphs` field** – the native SDK still expects it (the open issue #165 is still open). Using the harmless placeholder is the recommended workaround.
+
+### 3.2. `font-faces` table
+
+```json
+{
+  ""font-faces"": {
+    ""Noto Sans Regular"": [
+      {
+        ""url"": ""asset://fonts/NotoSans-Regular.ttf"",
+        ""unicode-range"": [""U+0000-00FF"", ""U+0100-024F"", ""U+1E00-1EFF""]
+      }
+    ],
+    ""Noto Sans Arabic"": [
+      {
+        ""url"": ""asset://fonts/NotoSansArabic-Regular.ttf"",
+        ""unicode-range"": [""U+0600-06FF"", ""U+0750-077F"", ""U+08A0-08FF""]
+      }
+    ],
+    ""Noto Sans Devanagari"": [
+      {
+        ""url"": ""asset://fonts/NotoSansDevanagari-Regular.ttf"",
+        ""unicode-range"": [""U+0900-097F""]
+      }
+    ],
+    ""Noto Sans CJK SC"": [
+      {
+        ""url"": ""asset://fonts/NotoSansCJKsc-Regular.otf"",
+        ""unicode-range"": [
+          ""U+2E80-2EFF"", ""U+3000-303F"", ""U+31C0-31EF"",
+          ""U+3400-4DBF"", ""U+4E00-9FFF"", ""U+F900-FAFF"",
+          ""U+20000-2A6DF"", ""U+2A700-2B73F"", ""U+2B740-2B81F""
+        ]
+      }
+    ]
+  },
+  ...
+}
+```
+
+*Key points*
+
+* **`url` must use the `asset://` scheme** (or `file://` if you prefer a custom file-provider).  
+* **`unicode-range`** limits the font to the scripts you intend; everything else falls back to the next entry in the `text-font` list or, if none matches, to the (missing) glyph PBFs – which simply stay invisible.  
+* The **names** (`""Noto Sans Regular""`, …) **must match exactly** the strings you put in each layer’s `text-font` property.
+
+### 3.3. Layer `text-font` lists
+
+```json
+{
+  ""layers"": [
+    {
+      ""id"": ""road-label"",
+      ""type"": ""symbol"",
+      ""source"": ""openmaptiles"",
+      ""source-layer"": ""transportation_name"",
+      ""layout"": {
+        ""text-field"": [""coalesce"", [""get"", ""name""], """"],
+        ""text-font"": [
+          ""Noto Sans Regular"",
+          ""Noto Sans Arabic"",
+          ""Noto Sans Devanagari"",
+          ""Noto Sans CJK SC""
+        ],
+        ""text-size"": 12
+      },
+      ""paint"": { ""text-color"": ""#222"" }
+    }
+    // … other layers …
+  ]
+}
+```
+
+*The order is a fallback list*: the first font that contains the needed code-point (according to its `unicode-range`) wins.
+
+---
+
+## 4. CJK handling – `localIdeographFontFamily`
+
+CJK characters are **drawn locally by default** (TinySDF) because a single tile would otherwise trigger dozens of glyph-range requests. The native SDK respects the same option as GL JS.
+
+```kotlin
+val mapOptions = MapLibreMapOptions.create()
+    .glyphs(""asset://fonts/{fontstack}/{range}.pbf"")   // placeholder from §3.1
+    .localIdeographFontFamily(""Noto Sans CJK SC, sans-serif"")
+    // other options (center, zoom, style URL, etc.)
+```
+
+*What this does*  
+
+* For any layer that **does not override `text-font`** (i.e. uses the default `[""sans-serif""]`), the CJK characters will be rendered with the **device-side font** you named (`Noto Sans CJK SC`).  
+* For layers that **explicitly set `text-font`** (as in the example above), the `localIdeographFontFamily` value is ignored – the SDK will use the font you listed in `text-font` (via `font-faces`). This is the recommended way because it gives you per-layer control.
+
+> **Tip:** If you want *all* CJK to use the same on-device font *and* you have a `text-font` list that already contains `""Noto Sans CJK SC""`, you can **skip the `localIdeographFontFamily`** entirely – the `font-faces` entry will win.
+
+---
+
+## 5. Putting it together in Android code
+
+```kotlin
+class OfflineMapActivity : AppCompatActivity() {
+
+    private lateinit var mapView: MapView
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // 1️⃣ Inflate a layout that contains a MapView (or create it programmatically)
+        mapView = MapView(this)
+        setContentView(mapView)
+
+        // 2️⃣ Build the map options
+        val mapOptions = MapLibreMapOptions.create()
+            .styleUri(""asset://style/offline-style.json"")   // the JSON we edited in §3
+            .glyphs(""asset://fonts/{fontstack}/{range}.pbf"") // placeholder
+            .localIdeographFontFamily(""Noto Sans CJK SC, sans-serif"")
+            .resourceOptions(
+                // Make sure the SDK can read assets (default works, but you can customise)
+                ResourceOptions.Builder()
+                    .assetPackagePath(""file:///android_asset/"")
+                    .build()
+            )
+
+        // 3️⃣ Initialise the map
+        mapView.getMapAsync { mapboxMap ->
+            // No further work is required – the SDK will:
+            //   • read the style JSON from assets,
+            //   • resolve each `text-font` name via the `font-faces` table,
+            //   • load the font files from assets,
+            //   • shape complex scripts with HarfBuzz,
+            //   • render CJK locally via TinySDF (or via the font you named).
+        }
+
+        // 4️⃣ (Optional) If you need to change fonts at runtime:
+        // mapboxMap.setFontFaces(myNewFontFacesObject)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        mapView.onStart()
+    }
+    override fun onStop() {
+        super.onStop()
+        mapView.onStop()
+    }
+    override fun onLowMemory() {
+        super.onLowMemory()
+        mapView.onLowMemory()
+    }
+    override fun onDestroy() {
+        super.onDestroy()
+        mapView.onDestroy()
+    }
+}
+```
+
+**Explanation of the key lines**
+
+| Line | What it does |
+|------|--------------|
+| `styleUri(""asset://style/offline-style.json"")` | Loads the style you edited (including `font-faces`). |
+| `glyphs(""asset://fonts/{fontstack}/{range}.pbf"")` | Supplies the required `glyphs` field but points to a location that contains **no** `.pbf` files, so the SDK never makes a network request. |
+| `localIdeographFontFamily(""Noto Sans CJK SC, sans-serif"")` | Tells the engine which on-device font to use for CJK when a layer does **not** specify its own `text-font`. |
+| `resourceOptions(... assetPackagePath ...)` | Guarantees the SDK can resolve `asset://` URLs on Android. (Usually the default works, but it’s explicit here.) |
+| `mapboxMap.setFontFaces(...)` | If you ever need to swap fonts after the map is created, you can call this with the same JSON structure as the `font-faces` property. |
+
+---
+
+## 6. Testing & Debugging
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| **All labels are invisible** | `glyphs` URL points to a real server that returns 404 **and** `font-faces` entries are missing or have mismatched names. | Verify the `font-faces` keys exactly match the `text-font` strings. Check Logcat for messages like `Unable to load glyph range …` – they are expected, but you should also see `Loading font from asset …` messages. |
+| **Latin text looks fine, but Arabic/Devanagari appear as separate letters** | `font-faces` entry for the script is missing or its `unicode-range` does not cover the code-points. | Add the appropriate entry (see §3.2) and make sure the font file actually contains those glyphs. |
+| **CJK characters are huge or blurry** | `localIdeographFontFamily` is set to a font that the device does not have, or the `unicode-range` for the CJK `font-faces` entry is wrong, causing the engine to fall back to TinySDF with the default `sans-serif`. | Ensure the CJK font file is present in assets and that the `unicode-range` covers the blocks you need. |
+| **App tries to hit the network on start** | You left the default `glyphs` URL (e.g. `https://demotiles.maplibre.org/font/...`). | Replace it with the `asset://` placeholder as shown in §3.1. |
+| **Right-to-left text appears left-to-right** | Using a version of the native SDK **older than 11.13.0** (pre-Harfbuzz shaping). | Upgrade the SDK, or (if you cannot) bundle the Mapbox RTL plugin and call `MapLibre.setRTLTextPlugin(...)` before map creation (same API as GL JS). |
+
+**Logcat tip:** The native SDK prints helpful messages at `INFO` level:
+
+```text
+[MapLibre] Loading font Noto Sans Arabic from asset://fonts/NotoSansArabic-Regular.ttf
+[MapLibre] Unicode range U+0600-U+06FF matched for codepoint U+0627
+[MapLibre] Glyph range 0-255 not found, falling back to local font rendering.
+```
+
+If you see the “Loading font …” lines, the `font-faces` mechanism is working.
+
+---
+
+## 7. Summary checklist
+
+| ✅ | Action |
+|----|--------|
+| **Bundle fonts** (`*.ttf`/`*.otf`) in `assets/fonts/`. |
+| **Add a `font-faces` table** to your style, using `asset://fonts/<file>` URLs and appropriate `unicode-range`s. |
+| **Set `glyphs`** to a harmless placeholder (`asset://fonts/{fontstack}/{range}.pbf`). |
+| **Provide a `text-font` list** in each symbol layer that includes the names you used in `font-faces`. |
+| **(Optional) CJK** – set `localIdeographFontFamily` in `MapLibreMapOptions` or rely on the `font-faces` entry. |
+| **Load the style** with `styleUri(""asset://…"")` and **initialize the map**. |
+| **Test** on a device with no network – you should see all labels rendered, including Arabic, Devanagari, and CJK, using the bundled fonts. |
+
+That’s it! With these settings your offline Android MapLibre Native app will render every label from the device-side fonts you ship, without ever contacting a glyph server. Happy mapping!",PASS,1.00,,All assertions passed,
+anti-pattern — porting a Native font-faces config to GL JS,skills/maplibre-fonts-glyphs/SKILL.md,I have a working `font-faces` config in my MapLibre Native app's stylesheet that renders local fonts offline with explicit Unicode ranges per file. I'm now building a MapLibre GL JS web app and want the same offline-font behavior — can I copy the same `font-faces` config into my GL JS stylesheet?,"**Short answer:** Yes. The `font-faces` block you already use in a MapLibre Native style can be copied straight into a MapLibre GL JS style and will give you the same “offline-font” behaviour – **provided you meet a few GL JS-specific requirements**.
+
+Below is a checklist, the exact steps to make it work, and the gotchas you’ll run into.
+
+---
+
+## 1️⃣ GL JS version matters
+
+| Feature | Minimum version |
+|---------|-----------------|
+| `font-faces` property read from the style JSON | **6.7.0** |
+| `map.setFontFaces()` runtime API (optional but handy) | **6.7.0** |
+| Local-font fallback when `glyphs` is missing or a range fails to load | **5.11.0** (but you still need `font-faces` for shaping) |
+
+> **If you are on an older GL JS build you must upgrade** – older builds ignore `font-faces` entirely and will fall back to the glyph-server (or to the generic system font).
+
+---
+
+## 2️⃣ Keep the same JSON structure
+
+```json
+{
+  ""version"": 8,
+  ""glyphs"": ""https://example.com/does/not/matter/{fontstack}/{range}.pbf"",   // can be omitted (see §4)
+  ""font-faces"": {
+    ""Noto Sans Regular"": [
+      {
+        ""url"": ""fonts/NotoSans-Regular.ttf"",
+        ""unicode-range"": [""U+0000-00FF"", ""U+0100-024F""]
+      }
+    ],
+    ""Noto Sans Devanagari"": [
+      {
+        ""url"": ""fonts/NotoSansDevanagari-Regular.ttf"",
+        ""unicode-range"": [""U+0900-097F""]
+      }
+    ]
+    // …more faces…
+  },
+  ""layers"": [ … ]
+}
+``*The object is exactly the same as the one you use in Native – the keys (`url`, `unicode-range`) are defined by the style spec and are understood by both SDKs.*
+
+---
+
+## 3️⃣ Make the font files reachable to the browser
+
+| Native requirement | GL JS requirement |
+|--------------------|-------------------|
+| `url` can be a `file://` path or an Android/iOS asset URI. | `url` **must be an HTTP(S) URL that the browser can fetch** (relative URLs are fine if they resolve to something the page can request). |
+| No CORS concerns. | If the fonts are hosted on a different origin, the server must send `Access-Control-Allow-Origin: *` (or your domain). Otherwise the request will be blocked and the fallback system font will be used. |
+
+**Typical offline setups**
+
+* **Bundle the fonts with the web app** – put the `.ttf/.otf` files in your `public/` folder and reference them with a relative URL (`""fonts/NotoSans-Regular.ttf""`).  
+* **Cache them with a Service Worker** – pre-cache the font URLs during the install step so the app works when the network is gone.  
+* **Data-URI embedding** – you can base-64-encode a small font and use a `data:` URL, but this quickly blows up the style size and is not recommended for full-size families.
+
+---
+
+## 4️⃣ Do you need a `glyphs` URL at all?
+
+* **If you want *pure* offline rendering** (no network request for any glyph PBF), **omit the `glyphs` property** from the style.  
+  * GL JS ≥ 5.11.0 treats a missing `glyphs` as “local-fonts only”.  
+  * Every `text-font` name is resolved exactly like a CSS `font-family` list: the browser loads the files you declared in `font-faces`, then falls back to the system fonts if a code-point isn’t covered by any `unicode-range`.  
+
+* **If you keep a `glyphs` URL** (e.g. you still want the classic Mapbox-style fallback for characters you didn’t list), GL JS will try to fetch the PBF first. When a range fails (404, CORS, etc.) it will automatically fall back to the local-font path and log a warning. This is safe, but it does generate a network request you might not want in an offline-only app.
+
+> **Bottom line:** For a truly offline app, **remove the `glyphs` field**. If you need it for some rare characters, keep it and make sure the server is reachable when the app is online.
+
+---
+
+## 5️⃣ Loading the `font-faces` at runtime (optional but useful)
+
+If you want to change the font set after the map has been created (e.g. user-selectable language packs), you can call:
+
+```javascript
+// after map has emitted 'load'
+map.setFontFaces({
+  ""Noto Sans Regular"": [
+    {
+      url: ""fonts/NotoSans-Regular.ttf"",
+      ""unicode-range"": [""U+0000-00FF"", ""U+0100-024F""]
+    }
+  ],
+  // …more faces…
+});
+```
+
+*The object you pass is identical to the `font-faces` block in the style.*  
+Calling `setFontFaces` replaces the whole block, so you can swap an entire language pack in one go.
+
+---
+
+## 6️⃣ Script-specific notes (CJK, Arabic, Devanagari, etc.)
+
+| Script | What you need in GL JS |
+|--------|------------------------|
+| **CJK (Chinese/Japanese/Korean)** | By default GL JS renders CJK locally via `localIdeographFontFamily`. You **do not need** glyph PBFs. If you want a specific CJK font, declare it in `font-faces` **and** set `localIdeographFontFamily` to that family (or leave it `false` if you *do* want served glyphs). |
+| **Arabic / Hebrew (RTL)** | Since GL JS 6.9.0 the engine shapes RTL text itself. Just list the appropriate Noto font in `text-font` and provide it in `font-faces`. No `setRTLTextPlugin` needed. |
+| **Devanagari, Thai, Khmer, Myanmar, etc. (complex shaping)** | GL JS ≥ 6.7.0 draws these scripts using the browser’s shaping engine **instead of glyph PBFs**. Provide the script-specific font in `font-faces` with a matching `unicode-range`. |
+| **Latin / Cyrillic / Greek** | Same as any other script – the `unicode-range` you defined will be honoured. If a range is missing, the browser falls back to the next font in the `text-font` list or to the system default. |
+
+---
+
+## 7️⃣ Quick “copy-paste” checklist
+
+1. **Upgrade** your GL JS bundle to `>=6.7.0`.  
+2. **Copy** the `font-faces` block from your Native style into the root of the GL JS style JSON.  
+3. **Make the URLs** point to files that the browser can fetch (relative to the page or absolute on the same origin).  
+4. **Add CORS headers** if you host the fonts on a different domain.  
+5. **Remove** the `glyphs` property if you truly want offline-only fonts.  
+6. (Optional) **Add** `localIdeographFontFamily` if you want a custom CJK fallback.  
+7. (Optional) **Call** `map.setFontFaces(style['font-faces'])` after `map.on('load')` to guarantee the fonts are registered before any label layers paint.  
+8. **Test** offline: open DevTools → Network → Offline, reload the page, and verify that all labels still appear (no 404s for `*.pbf`).  
+
+---
+
+## 8️⃣ TL;DR
+
+*Yes – the same `font-faces` JSON works in GL JS.*  
+Just make sure:
+
+* You’re on GL JS ≥ 6.7.0.  
+* The `url`s are reachable by the browser (serve them from the same origin or enable CORS).  
+* For a fully offline experience, drop the `glyphs` field (or keep it and accept the extra request).  
+* Cache the font files (Service Worker, pre-cache, or bundle) so they’re available when the network is gone.  
+
+Once those points are satisfied, your web app will render labels exactly the way your native app does—using the local font files you supplied, with the Unicode-range filtering you already defined. Happy mapping!",PASS,1.00,,All assertions passed,
+explicit — right-to-left Arabic and Hebrew labels on GL JS 6,skills/maplibre-fonts-glyphs/SKILL.md,My MapLibre GL JS 6 map has Arabic and Hebrew place names. What do I need to set up so those labels read right-to-left with the Arabic letters joined correctly?,"## TL;DR  
+* **Use MapLibre GL JS ≥ 6.9.0** – it shapes Arabic/Hebrew and handles right-to-left (RTL) text automatically.  
+* Load a font that contains the needed script (e.g. *Noto Sans Arabic* / *Noto Sans Hebrew*) either from a glyph-PBF server **or** as a local/web font via the style’s `font-faces`.  
+* Add the font name to every layer’s `text-font` fallback list.  
+* **No `setRTLTextPlugin` call is required** (it is deprecated).  
+
+If you are on an older GL JS version (< 6.9.0) you must load the RTL-text plugin **before** creating the map.
+
+---
+
+## 1. Verify the MapLibre version
+
+```js
+console.log(maplibregl.version);   // must be >= 6.9.0
+```
+
+If you are on 6.8.x or older, upgrade the library (or use the plugin described in §5).
+
+---
+
+## 2. Choose a font that supports Arabic & Hebrew
+
+| Font (free, Unicode-complete) | Script(s) covered | Typical `text-font` name |
+|-------------------------------|-------------------|--------------------------|
+| Noto Sans Arabic              | Arabic            | `""Noto Sans Arabic""` |
+| Noto Sans Hebrew              | Hebrew            | `""Noto Sans Hebrew""` |
+| Noto Sans Regular (Latin)     | Latin fallback    | `""Noto Sans Regular""` |
+
+You can use the same font family for both scripts (e.g. *Noto Sans* with script-specific variants) – just list each variant in the fallback order.
+
+---
+
+## 3. Make the font available to the map
+
+### 3-a. **Option 1 – Serve glyph PBFs (classic way)**  
+
+1. **Copy or generate** the `{fontstack}/{range}.pbf` tree for the chosen fonts.  
+   * Pre-built sets are in the **openmaptiles/fonts** or **UNDP-Data/fonts** repos.  
+2. Host them on a domain you control (CORS must allow `*` or your site).  
+3. Set the style’s `glyphs` URL to point at your host, e.g.:
+
+```json
+{
+  ""glyphs"": ""https://mytiles.example.com/fonts/{fontstack}/{range}.pbf"",
+  ...
+}
+```
+
+4. Ensure the folder names match the `text-font` strings exactly (`Noto%20Sans%20Arabic`, etc.).
+
+> **Result:** The map will request the appropriate PBFs. For Arabic/Hebrew the glyphs are still used, but the shaping (joining, RTL order) is performed by the GL JS engine.
+
+### 3-b. **Option 2 – Use local/web fonts (no glyph server needed)**  
+
+Since GL JS ≥ 5.11.0 you can omit `glyphs` entirely and let the browser render the text.
+
+```json
+{
+  // omit the ""glyphs"" property completely
+}
+```
+
+Then load the font files with `@font-face` (or any other web-font loader) **and** declare them in the style’s `font-faces` property so the SDK knows which `text-font` name maps to which file:
+
+```json
+{
+  ""font-faces"": {
+    ""Noto Sans Arabic"": [
+      {
+        ""url"": ""https://mycdn.example.com/fonts/NotoSansArabic-Regular.ttf"",
+        ""unicode-range"": [""U+0600-06FF"", ""U+0750-077F"", ""U+08A0-08FF"", ""U+FB50-FDFF"", ""U+FE70-FEFF""]
+      }
+    ],
+    ""Noto Sans Hebrew"": [
+      {
+        ""url"": ""https://mycdn.example.com/fonts/NotoSansHebrew-Regular.ttf"",
+        ""unicode-range"": [""U+0590-05FF""]
+      }
+    ]
+  }
+}
+```
+
+*In GL JS you can also set the same object at runtime:*
+
+```js
+map.setFontFaces({
+  ""Noto Sans Arabic"": [{ url: ""/fonts/NotoSansArabic-Regular.ttf"", ""unicode-range"": [""U+0600-06FF""] }],
+  ""Noto Sans Hebrew"": [{ url: ""/fonts/NotoSansHebrew-Regular.ttf"", ""unicode-range"": [""U+0590-05FF""] }]
+});
+```
+
+> **Result:** No glyph-PBF requests are made; the browser’s text engine draws the characters, handling joining and RTL layout automatically.
+
+---
+
+## 4. Add the font to your style layers
+
+Every symbol layer that shows place names must list the font(s) in its `text-font` property, ordered from most-specific to generic fallback:
+
+```json
+{
+  ""id"": ""place-labels"",
+  ""type"": ""symbol"",
+  ""source"": ""osm"",
+  ""source-layer"": ""place"",
+  ""layout"": {
+    ""text-field"": [""get"", ""name""],
+    ""text-font"": [
+      ""Noto Sans Arabic"",   // try Arabic first
+      ""Noto Sans Hebrew"",   // then Hebrew
+      ""Noto Sans Regular""   // finally Latin fallback
+    ],
+    ""text-size"": 12
+  },
+  ""paint"": {
+    ""text-color"": ""#222""
+  }
+}
+```
+
+If a feature’s `name` is Arabic, the first matching font (Arabic) will be used; if it’s Hebrew, the second matches; otherwise Latin falls back.
+
+---
+
+## 5. (Only for GL JS < 6.9.0) Load the RTL-text plugin
+
+```js
+import { setRTLTextPlugin } from 'maplibre-gl';
+
+// Must run **before** `new maplibregl.Map()`
+setRTLTextPlugin(
+  'https://unpkg.com/@mapbox/mapbox-gl-rtl-text@0.3.0/dist/mapbox-gl-rtl-text.js',
+  /* lazy */ false
+);
+```
+
+After the plugin is loaded, create the map as usual.  
+*From 6.9.0 onward the plugin is no longer needed and the call will be ignored.*
+
+---
+
+## 6. Verify the result
+
+1. Open the map in a browser.  
+2. Inspect a label that contains Arabic or Hebrew characters.  
+3. In the DevTools **Network** tab you should see **no** `*.pbf` requests for those characters (if you are using option 2).  
+4. The text should appear **joined** (e.g. Arabic letters forming ligatures) and ordered **right-to-left**.  
+
+If you still see broken characters:
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| Characters appear as separate letters (no joining) | Using a font that lacks the script or missing `unicode-range` | Ensure the correct Noto variant is loaded and the `unicode-range` covers the script. |
+| Text is invisible | `glyphs` URL points to a 404 and you are not using local fonts | Either host the missing PBFs or switch to the local-font approach (omit `glyphs`). |
+| Mixed Latin + Arabic in the same label, but Arabic is rendered with a generic sans-serif | `font-faces` entry missing or `text-font` list does not include the Arabic font first | Add the Arabic font name at the front of `text-font`. |
+| Right-to-left order is wrong (still LTR) | Using GL JS < 6.9.0 without the RTL plugin | Load the plugin as shown in §5 or upgrade. |
+
+---
+
+## 7. Native SDKs (quick note)
+
+* MapLibre Native reads the same `font-faces` property (Android ≥ 11.13.0, iOS ≥ 6.18.0).  
+* It always uses HarfBuzz for shaping, so Arabic/Hebrew will be correct as long as the font files are reachable via URLs that the native app can fetch (e.g., bundled assets served via `file://` or a local HTTP server).  
+* No separate RTL plugin is required.
+
+---
+
+## 8. Summary checklist
+
+- [ ] **MapLibre GL JS version ≥ 6.9.0** (or load RTL plugin for older versions).  
+- [ ] **Font files** for Arabic/Hebrew are available (either via glyph-PBF server *or* as web fonts).  
+- [ ] **`font-faces`** entry (or glyph server) maps the exact `text-font` names you use.  
+- [ ] **`text-font`** list on each label layer includes the script-specific font before any generic fallback.  
+- [ ] **`glyphs`** is either correctly pointing at a server **or** omitted for pure local-font rendering.  
+- [ ] Test in the browser; confirm no missing glyph requests and correct RTL shaping.
+
+Following these steps will give you fully-functional Arabic and Hebrew place-name labels that join correctly and flow right-to-left on a MapLibre GL JS 6 map.",PASS,1.00,,All assertions passed,
+implicit — Devanagari labels drawn letter by letter,skills/maplibre-fonts-glyphs/SKILL.md,"Hindi labels on my MapLibre GL JS map come out wrong: vowel signs and conjuncts land in the wrong place, as if each letter were drawn on its own. My style has a glyphs URL that serves Noto Sans Devanagari. How do I fix it?","## TL;DR
+1. **Upgrade MapLibre GL JS** to **≥ 6.15.0** (any 6.x release after 6.7 already fixes Devanagari shaping, 6.15 is the safest).  
+2. **Add a `font-faces` entry** that points to a Devanagari-capable font file (e.g. *Noto Sans Devanagari*), limiting it to the Devanagari Unicode block.  
+3. Keep the `glyphs` URL if you still need it for other scripts, but the `font-faces` entry will make the browser do the shaping for Devanagari, so the glyph-PBFs are ignored for those code points.  
+4. (Optional) Call `map.setFontFaces()` at runtime if you need to change the mapping after the map is created.  
+
+That’s all you need – the vowel signs and conjuncts will be rendered correctly.
+
+---
+
+## Why the problem happens
+
+| What you have | What MapLibre does (pre-6.7) |
+|---------------|------------------------------|
+| `glyphs` URL → Noto Sans Devanagari PBFs | Glyphs are **single code-point SDF images**. The engine draws each Unicode code point independently, so a base consonant, a vowel sign, a halant, etc. are placed side-by-side. Devanagari (and other complex scripts) need **grapheme-cluster shaping**, which the old glyph-PBF pipeline cannot provide. |
+| GL JS 5.x / early 6.x | Same problem – you see “floating” vowel signs and broken conjuncts. |
+
+Since **MapLibre GL JS 6.7.0** the engine started using the browser’s text layout engine for scripts that require shaping (Devanagari, Bengali, Khmer, Thai, etc.). From **6.15.0** this behavior is guaranteed for *all* complex scripts, even when a `glyphs` URL is present. The glyph PBFs are still fetched for simple scripts (Latin, CJK ideographs, etc.) but are ignored for the shaped scripts.
+
+If you are on an older version, the only workaround is to **remove the glyphs URL** (forcing the local-font fallback) or to **upgrade**. The local-font fallback works only for CJK; for Devanagari you need the browser shaping path, which is only available from 6.7 onward.
+
+---
+
+## Step-by-step fix
+
+### 1. Upgrade MapLibre GL JS
+
+```html
+<script src=""https://unpkg.com/maplibre-gl@6.15.0/dist/maplibre-gl.js""></script>
+<link href=""https://unpkg.com/maplibre-gl@6.15.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+```
+
+*If you already use a bundler, bump the `maplibre-gl` version in `package.json` and run `npm install`.*
+
+> **Note** – Native SDKs already use the HarfBuzz shaping engine, so they are not affected by this issue. The fix below is only for the web (GL JS) side.
+
+### 2. Add a `font-faces` entry for Devanagari
+
+The style’s root object gets a `font-faces` property. It maps the **exact `text-font` name** you use in your symbol layers to one or more font files. Include a `unicode-range` that covers the Devanagari block so the browser knows when to use that file.
+
+```json
+{
+  ""version"": 8,
+  ""glyphs"": ""https://my-glyphs.example.com/{fontstack}/{range}.pbf"",
+  ""font-faces"": {
+    ""Noto Sans Devanagari Regular"": [
+      {
+        ""url"": ""https://example.com/fonts/NotoSansDevanagari-Regular.ttf"",
+        ""unicode-range"": [""U+0900-097F""]   // Devanagari block
+      }
+    ]
+  },
+  ""layers"": [
+    {
+      ""id"": ""place-labels-hi"",
+      ""type"": ""symbol"",
+      ""source"": ""osm"",
+      ""source-layer"": ""place"",
+      ""filter"": [""=="", ""$type"", ""Point""],
+      ""layout"": {
+        ""text-field"": [""get"", ""name:hi""],
+        ""text-font"": [""Noto Sans Devanagari Regular"", ""Noto Sans Regular""],  // fallback
+        ""text-size"": 12
+      },
+      ""paint"": {
+        ""text-color"": ""#222""
+      }
+    }
+  ]
+}
+```
+
+**Key points**
+
+* The string `""Noto Sans Devanagari Regular""` **must match** the name you put in `text-font`.  
+* The `url` must be reachable by the browser (CORS headers, HTTPS, etc.).  
+* The `unicode-range` limits the file to Devanagari; any other code points fall back to the normal `glyphs` pipeline (or other `font-faces` entries).
+
+### 3. (Optional) Set the mapping at runtime
+
+If you need to add or replace a font after the map is already created, use the `setFontFaces` API:
+
+```javascript
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'style.json',
+  center: [77.2, 28.6],
+  zoom: 10
+});
+
+map.on('style.load', () => {
+  map.setFontFaces({
+    ""Noto Sans Devanagari Regular"": [
+      {
+        url: ""https://example.com/fonts/NotoSansDevanagari-Regular.ttf"",
+        ""unicode-range"": [""U+0900-097F""]
+      }
+    ]
+  });
+});
+```
+
+Calling `setFontFaces` replaces the whole `font-faces` object, so include *all* fonts you still need.
+
+### 4. Verify the result
+
+* Open the map in the browser’s dev tools → **Network** tab.  
+* You should see **no requests** for `.../Noto%20Sans%20Devanagari%20Regular/0-255.pbf` (or any other Devanagari range).  
+* The text should now be rendered with proper vowel-sign placement and conjunct formation.
+
+If you still see glyph-PBF requests for Devanagari, double-check that:
+
+1. The `text-font` name exactly matches the key in `font-faces`.  
+2. The `unicode-range` covers the characters you are displaying.  
+3. The style is re-loaded after you edit the JSON (hard refresh or `map.setStyle`).
+
+---
+
+## Full minimal example (HTML)
+
+```html
+<!doctype html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>Devanagari labels – fixed</title>
+  <link href=""https://unpkg.com/maplibre-gl@6.15.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <style>#map {position:absolute; top:0; bottom:0; width:100%;}</style>
+</head>
+<body>
+<div id=""map""></div>
+
+<script src=""https://unpkg.com/maplibre-gl@6.15.0/dist/maplibre-gl.js""></script>
+<script>
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: {
+      ""version"": 8,
+      ""glyphs"": ""https://demotiles.maplibre.org/font/{fontstack}/{range}.pbf"",
+      ""font-faces"": {
+        ""Noto Sans Devanagari Regular"": [
+          {
+            ""url"": ""https://raw.githubusercontent.com/googlefonts/noto-fonts/main/hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Regular.ttf"",
+            ""unicode-range"": [""U+0900-097F""]
+          }
+        ]
+      },
+      ""sources"": {
+        ""osm"": {
+          ""type"": ""vector"",
+          ""url"": ""https://example.com/tileset.json""
+        }
+      },
+      ""layers"": [
+        {
+          ""id"": ""place-labels-hi"",
+          ""type"": ""symbol"",
+          ""source"": ""osm"",
+          ""source-layer"": ""place"",
+          ""filter"": [""=="", ""$type"", ""Point""],
+          ""layout"": {
+            ""text-field"": [""get"", ""name:hi""],
+            ""text-font"": [""Noto Sans Devanagari Regular"", ""Noto Sans Regular""],
+            ""text-size"": 14
+          },
+          ""paint"": {
+            ""text-color"": ""#111""
+          }
+        }
+      ]
+    },
+    center: [77.2, 28.6],
+    zoom: 10
+  });
+</script>
+</body>
+</html>
+```
+
+Open this page, and you’ll see Hindi place names (e.g. “दिल्ली”) with proper vowel-sign placement and conjuncts.
+
+---
+
+## What if you *must* keep the glyphs URL for other scripts?
+
+You can keep the `glyphs` field; it will still be used for Latin, CJK, etc. The `font-faces` entry **overrides** the glyph-PBF pipeline *only* for the Unicode ranges you declare. So you get the best of both worlds:
+
+| Script | Source used |
+|--------|-------------|
+| Latin / Greek / Cyrillic | Glyph PBFs from `glyphs` URL |
+| CJK (ideographs) | Local-font generation (`localIdeographFontFamily`) |
+| Devanagari, Bengali, Khmer, Thai, Myanmar, etc. | Browser-shaped font from `font-faces` |
+
+---
+
+## Common pitfalls & troubleshooting checklist
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| Vowel signs still misplaced | Using MapLibre GL JS < 6.7 | Upgrade to ≥ 6.15 |
+| No network request for Devanagari PBFs, but still wrong | `text-font` name does not match `font-faces` key | Ensure exact string match (including case & spaces) |
+| Font falls back to a generic sans-serif | `unicode-range` missing or too narrow | Add `""unicode-range"": [""U+0900-097F""]` (or broader) |
+| CORS error loading the `.ttf`/`.otf` file | Server missing `Access-Control-Allow-Origin` header | Add appropriate CORS header or serve via same origin |
+| Glyphs still requested for Devanagari after adding `font-faces` | Style not reloaded after edit | Hard-refresh the page or call `map.setStyle` again |
+| Text disappears completely | `font-faces` entry points to a broken URL (404) | Verify the URL works directly in the browser |
+
+---
+
+## Native SDK note (for completeness)
+
+MapLibre **Native** (Android / iOS) already uses HarfBuzz shaping, so Devanagari works out-of-the-box *provided* the style includes a matching `font-faces` entry (or the font is bundled with the app). The same JSON you use for GL JS works there; just make sure the URLs are reachable on the device (e.g., `file:///android_asset/...` or a remote HTTPS URL).
+
+---
+
+## TL;DR recap (one-liner)
+
+> **Upgrade to MapLibre GL JS ≥ 6.15, add a `font-faces` entry that maps “Noto Sans Devanagari Regular” (or your chosen Devanagari font) to a `.ttf/.otf` file limited to `U+0900-097F`, and keep your `glyphs` URL for other scripts. The browser will then shape Hindi text correctly, fixing misplaced vowel signs and conjuncts.**",PASS,1.00,,All assertions passed,
+negative — out-of-scope question about hillshade/terrain layers,skills/maplibre-fonts-glyphs/SKILL.md,How do I add a hillshade layer from a raster-dem source to my MapLibre GL JS style?,"Below is a minimal, step-by-step example that shows how to:
+
+1. **Add a raster-DEM source** (any tile service that returns 16-bit elevation tiles, e.g. MapLibre’s demo DEM, a self-hosted MBTiles server, or a Cloud-Optimized GeoTIFF endpoint).  
+2. **Create a `hillshade` layer** that draws shaded relief from that DEM.  
+3. (Optional) tweak the visual appearance with the hillshade paint properties.
+
+You can drop the code into a plain HTML page or into the `initMap` function of an existing MapLibre GL JS app.
+
+---
+
+## 1. Basic HTML skeleton
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>MapLibre GL JS – Hillshade from raster-DEM</title>
+  <script src=""https://unpkg.com/maplibre-gl@6.15.0/dist/maplibre-gl.js""></script>
+  <link href=""https://unpkg.com/maplibre-gl@6.15.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <style>
+    body { margin:0; padding:0; }
+    #map { position:absolute; top:0; bottom:0; width:100%; }
+  </style>
+</head>
+<body>
+<div id=""map""></div>
+
+<script>
+  // The code in the next section goes here
+</script>
+</body>
+</html>
+```
+
+> **Tip:** Use the same MapLibre GL JS version (≥ 5.0) for full hillshade support. The example uses 6.15.0, the latest stable at the time of writing.
+
+---
+
+## 2. Create the map and add the raster-DEM source
+
+```javascript
+const map = new maplibregl.Map({
+  container: 'map',
+  style: {
+    version: 8,
+    sources: {
+      // Base map – you can replace this with any vector style you like
+      ""osm"": {
+        type: ""raster"",
+        tiles: [
+          ""https://a.tile.openstreetmap.org/{z}/{x}/{y}.png"",
+          ""https://b.tile.openstreetmap.org/{z}/{x}/{y}.png"",
+          ""https://c.tile.openstreetmap.org/{z}/{x}/{y}.png""
+        ],
+        tileSize: 256,
+        attribution: ""© OpenStreetMap contributors""
+      },
+
+      // ---- 2️⃣  Raster-DEM source -------------------------------------------------
+      ""dem"": {
+        type: ""raster-dem"",
+        // Example public DEM tiles (MapLibre demo server). Replace with your own.
+        tiles: [
+          ""https://demotiles.maplibre.org/terrain-tiles/{z}/{x}/{y}.png""
+        ],
+        tileSize: 256,
+        // Important: tell the style that this source contains elevation data
+        // (required for hillshade and for the `terrain` source option).
+        // The `encoding` can be ""mapbox"" (default) or ""terrarium"".
+        // The demo tiles use Mapbox encoding.
+        encoding: ""mapbox""
+      }
+    },
+
+    // Simple raster base layer so we can see the hillshade on top of something.
+    layers: [
+      {
+        id: ""osm-basemap"",
+        type: ""raster"",
+        source: ""osm""
+      }
+    ]
+  },
+  center: [0, 0],
+  zoom: 2
+});
+```
+
+### What the `raster-dem` source does
+
+* `type: ""raster-dem""` tells MapLibre that the tiles contain elevation values rather than colors.  
+* `encoding` describes how the 16-bit elevation is packed into the PNG.  
+  * `""mapbox""` – elevation = (R × 256 + G) − 32768 (the format used by Mapbox Terrain-RGB).  
+  * `""terrarium""` – elevation = (R × 256 + G + B / 256) − 32768 (Mapbox Terrarium).  
+* The source can be used by both a **hillshade** layer (which we’ll add next) and a **terrain** source (`map.setTerrain`) if you also want 3-D extrusion.
+
+---
+
+## 3. Add the hillshade layer
+
+```javascript
+map.on('load', () => {
+  // ---- 3️⃣  Hillshade layer ----------------------------------------------------
+  map.addLayer({
+    id: ""hillshade"",
+    type: ""hillshade"",
+    source: ""dem"",          // <-- reference the raster-DEM source above
+    // Optional: you can limit the hillshade to a specific zoom range
+    minzoom: 0,
+    maxzoom: 22,
+
+    // ---- Paint properties (all optional) ------------------------------------
+    paint: {
+      // Lightness of the illuminated side (0-1). Default 0.5.
+      ""hillshade-illumination-direction"": 315, // degrees clockwise from north
+      ""hillshade-exaggeration"": 0.5,           // 0-1, higher = more contrast
+      ""hillshade-shadow-color"": ""rgba(0,0,0,0.5)"",
+      ""hillshade-highlight-color"": ""rgba(255,255,255,0.5)"",
+      ""hillshade-accent-color"": ""rgba(255,255,255,0.2)""
+    }
+  });
+
+  // (Optional) If you also want 3-D terrain, enable it now:
+  // map.setTerrain({ source: ""dem"", exaggeration: 1.5 });
+});
+```
+
+### Key points about the hillshade layer
+
+| Property | Meaning | Typical values |
+|----------|---------|----------------|
+| `hillshade-illumination-direction` | Direction of the simulated light source (degrees clockwise from north). | 315 (north-west) is a common default; 45 gives a “sunrise” look. |
+| `hillshade-exaggeration` | Multiplies the slope before shading; makes relief look more dramatic. | 0.5 – 1.5 (1 = default). |
+| `hillshade-shadow-color` / `hillshade-highlight-color` / `hillshade-accent-color` | RGBA colors for the shadow, highlight, and accent (mid-tone) parts of the shading. | Keep the defaults or tweak for a specific visual style. |
+
+All three paint properties are **optional**; if omitted the defaults produce a classic “relief map” look.
+
+---
+
+## 4. Full working example (copy-paste)
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>MapLibre GL JS – Hillshade from raster-DEM</title>
+  <script src=""https://unpkg.com/maplibre-gl@6.15.0/dist/maplibre-gl.js""></script>
+  <link href=""https://unpkg.com/maplibre-gl@6.15.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <style>
+    body { margin:0; padding:0; }
+    #map { position:absolute; top:0; bottom:0; width:100%; }
+  </style>
+</head>
+<body>
+<div id=""map""></div>
+
+<script>
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: {
+      version: 8,
+      sources: {
+        ""osm"": {
+          type: ""raster"",
+          tiles: [
+            ""https://a.tile.openstreetmap.org/{z}/{x}/{y}.png"",
+            ""https://b.tile.openstreetmap.org/{z}/{x}/{y}.png"",
+            ""https://c.tile.openstreetmap.org/{z}/{x}/{y}.png""
+          ],
+          tileSize: 256,
+          attribution: ""© OpenStreetMap contributors""
+        },
+        ""dem"": {
+          type: ""raster-dem"",
+          tiles: [
+            ""https://demotiles.maplibre.org/terrain-tiles/{z}/{x}/{y}.png""
+          ],
+          tileSize: 256,
+          encoding: ""mapbox""
+        }
+      },
+      layers: [
+        { id: ""osm-basemap"", type: ""raster"", source: ""osm"" }
+      ]
+    },
+    center: [0, 0],
+    zoom: 2
+  });
+
+  map.on('load', () => {
+    map.addLayer({
+      id: ""hillshade"",
+      type: ""hillshade"",
+      source: ""dem"",
+      paint: {
+        ""hillshade-illumination-direction"": 315,
+        ""hillshade-exaggeration"": 0.7,
+        ""hillshade-shadow-color"": ""rgba(0,0,0,0.5)"",
+        ""hillshade-highlight-color"": ""rgba(255,255,255,0.5)"",
+        ""hillshade-accent-color"": ""rgba(255,255,255,0.2)""
+      }
+    });
+
+    // Uncomment to enable 3-D terrain as well:
+    // map.setTerrain({ source: ""dem"", exaggeration: 1.5 });
+  });
+</script>
+</body>
+</html>
+```
+
+Open the file in a browser and you’ll see a world map with a subtle shaded-relief overlay. Zoom in/out and pan around – the hillshade updates automatically because it’s derived from the raster-DEM tiles.
+
+---
+
+## 5. Common pitfalls & troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| **No hillshade appears** (just the base raster) | • The `dem` source is missing or mis-typed.<br>• The source tiles are not reachable (CORS, 404). | Verify the source name (`dem`) matches the `source` property in the layer. Check the network tab for tile requests; ensure the server sends `Access-Control-Allow-Origin: *` (or your domain). |
+| **Hillshade looks flat / no contrast** | • `hillshade-exaggeration` is too low (default 0.5). | Increase `hillshade-exaggeration` to 1.0 – 1.5. |
+| **Colors look wrong (e.g., all white or all black)** | • The DEM tiles use a different encoding (`terrarium` vs. `mapbox`). | Set the correct `encoding` property on the `raster-dem` source. |
+| **CORS error when loading DEM tiles** | • The tile server does not send CORS headers. | Add `Access-Control-Allow-Origin: *` on the server, or proxy the tiles through a CORS-enabled endpoint. |
+| **Hillshade flickers or disappears at high zoom** | • The DEM source does not provide tiles at that zoom level. | Provide higher-zoom DEM tiles, or set `maxzoom` on the hillshade layer lower than the missing zooms. |
+| **You want 3-D terrain *and* hillshade** | • You added `map.setTerrain` but the hillshade vanished. | Hillshade works independently; just keep both the `hillshade` layer and the `setTerrain` call. Ensure the hillshade layer is **above** the base raster but **below** any 3-D extrusion layers you add. |
+
+---
+
+## 6. Going further
+
+* **Custom DEM source** – If you have your own GeoTIFF or MBTiles, you can serve it via a simple XYZ endpoint (e.g., using `tileserver-gl`, `t_rex`, or a Cloud-Optimized GeoTIFF server). The URL template goes in the `tiles` array.
+* **Styling the base map** – Replace the OSM raster with a vector style (e.g., MapLibre’s `streets-v8`) and keep the hillshade on top for a “terrain-styled” look.
+* **Dynamic illumination** – You can animate `hillshade-illumination-direction` with `map.setPaintProperty` to simulate a moving sun.
+* **Performance tip** – Hillshade is cheap because the shading is done on the GPU from the DEM values; you can safely enable it at all zoom levels.
+
+---
+
+### TL;DR
+
+1. **Add a `raster-dem` source** that points at your elevation tiles.  
+2. **Add a layer** with `""type"": ""hillshade""` and `""source"": ""<your-dem-source>""`.  
+3. (Optional) tweak the hillshade paint properties (`exaggeration`, `illumination-direction`, colors).  
+4. (Optional) call `map.setTerrain({source: ""<your-dem-source>""})` if you also need 3-D terrain.
+
+That’s all you need to get shaded relief on a MapLibre GL JS map! Happy mapping.",PASS,1.00,,All assertions passed,
+explicit — CJK labels in a chosen font where layers set text-font,skills/maplibre-fonts-glyphs/SKILL.md,"I'm on the latest MapLibre GL JS. My style has a glyphs URL, and every label layer sets `text-font` to `[""Roboto Regular""]`. Chinese place names render in the browser's default sans-serif. I want them drawn in Noto Sans SC, which I can host as a font file, without changing how the Latin labels look. How do I set that up?","Below is a **step-by-step recipe** that lets you keep your existing Latin labels (Roboto Regular drawn from the glyphs server) **and** draw every Chinese character with a locally-hosted **Noto Sans SC** font file.  
+The trick is to use the **`font-faces`** property together with a **Unicode-range filter** – this tells MapLibre GL JS “use this font *only* for the CJK code-points, otherwise fall back to the normal glyph-PBF stack”.
+
+---
+
+## 1. Host the Noto Sans SC file
+
+| What you need | How to serve it |
+|---------------|-----------------|
+| `NotoSansSC-Regular.otf` (or `.ttf`) – any of the Noto Sans SC family files | Put it on a web server that you control (e.g. `https://example.com/fonts/NotoSansSC-Regular.otf`). **Important:** the response must include CORS headers (`Access-Control-Allow-Origin: *` or your domain) so the browser can fetch it from a MapLibre map page on a different origin. |
+
+> **Tip:** If you already have a CDN or static-file bucket (S3, Cloudflare R2, Netlify, Vercel, etc.) just upload the file there and enable public read access.
+
+---
+
+## 2. Add a `font-faces` entry to your style
+
+Edit the **root** of your style JSON (outside of `layers`, `sources`, etc.) and add a `font-faces` object that maps the **exact** `text-font` name you already use (`""Roboto Regular""`) to the Noto Sans SC file **only for the CJK ranges**.
+
+```json
+{
+  ""version"": 8,
+  ""glyphs"": ""https://my-glyphs.example.com/{fontstack}/{range}.pbf"",
+  ""font-faces"": {
+    ""Roboto Regular"": [
+      {
+        ""url"": ""https://example.com/fonts/NotoSansSC-Regular.otf"",
+        ""unicode-range"": [
+          ""U+3000-30FF"",   // CJK Symbols & Punctuation
+          ""U+3400-4DBF"",   // CJK Unified Ideographs Extension A
+          ""U+4E00-9FFF"",   // CJK Unified Ideographs
+          ""U+F900-FAFF"",   // CJK Compatibility Ideographs
+          ""U+20000-2A6DF"", // CJK Unified Ideographs Extension B
+          ""U+2A700-2B73F"", // CJK Unified Ideographs Extension C
+          ""U+2B740-2B81F"", // CJK Unified Ideographs Extension D
+          ""U+2B820-2CEAF"", // CJK Unified Ideographs Extension E
+          ""U+2F800-2FA1F""  // CJK Compatibility Ideographs Supplement
+        ]
+      }
+    ]
+  },
+
+  /* … the rest of your style (sources, layers, etc.) … */
+}
+```
+
+### Why this works
+
+* **`text-font` stays exactly the same** (`[""Roboto Regular""]`).  
+* For any code-point **outside** the listed ranges, MapLibre looks up the glyph in the `glyphs` URL (your existing Roboto PBFs).  
+* For any code-point **inside** the ranges (i.e. all Chinese characters), the browser loads the **Noto Sans SC** OTF and renders the glyph locally via the text-shaping engine (HarfBuzz on Native, the browser’s own engine on GL JS).  
+* No extra glyph-PBFs are needed for CJK, and the Latin look is untouched.
+
+---
+
+## 3. Load the `font-faces` at runtime (optional but recommended)
+
+If you are **modifying the style on the fly** (e.g. you fetch the style via `fetch()` or you build it in JavaScript), you need to tell the map about the new `font-faces` after the map instance is created:
+
+```javascript
+import maplibregl from 'maplibre-gl';
+
+// 1️⃣ Create the map (glyphs URL can stay)
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://example.com/styles/my-style.json', // the JSON that contains the font-faces block above
+  center: [116.4, 39.9],
+  zoom: 5
+});
+
+// 2️⃣ When the style is loaded, push the font-faces to the runtime API
+map.on('style.load', () => {
+  // Grab the font-faces object from the loaded style (or build it yourself)
+  const fontFaces = map.getStyle().fontFaces; // <-- works in GL JS ≥ 6.7.0
+  if (fontFaces) {
+    map.setFontFaces(fontFaces);
+  }
+});
+```
+
+*If your style is static (served as a file that already contains the `font-faces` block), you **don’t need** the `setFontFaces` call – the map reads it automatically on `style.load`.*
+
+---
+
+## 4. Verify it works
+
+1. Open the map page and open the browser console.  
+2. You should see a network request for `NotoSansSC-Regular.otf`. No 404s.  
+3. Chinese place-name labels should now appear in the Noto Sans SC design (check the glyph shapes – they differ from the generic `sans-serif`).  
+4. Latin labels (road names, city names in the Latin alphabet, etc.) should still look exactly like they did before (Roboto Regular from the glyph server).
+
+If you still see the generic sans-serif:
+
+* **Check the console for CORS errors** – the font file must be fetchable.  
+* **Confirm the Unicode range strings are correct** – a typo will make the range not match and the fallback will be used.  
+* **Make sure the `text-font` name matches** (`""Roboto Regular""` must be identical, case-sensitive, to the entry in `font-faces`).  
+* **Clear the map’s font cache** (hard-refresh the page or add a cache-busting query string to the font URL).
+
+---
+
+## 5. What if you prefer an explicit fallback list instead of `font-faces`?
+
+You could also write the layer’s `text-font` as:
+
+```json
+""text-font"": [""Roboto Regular"", ""Noto Sans SC""]
+```
+
+That works **only** when you *omit* the `glyphs` field **or** when the CJK glyphs are served from a glyph server that contains Noto Sans SC.  
+Because you already have a glyphs URL that only knows Roboto, the `font-faces` approach is the cleanest way to keep the Latin stack unchanged while swapping the CJK rendering to a local font.
+
+---
+
+## 6. TL;DR – Minimal change checklist
+
+| ✅ | Action |
+|---|--------|
+| 1 | Upload `NotoSansSC-Regular.otf` to a CORS-enabled URL (e.g. `https://example.com/fonts/NotoSansSC-Regular.otf`). |
+| 2 | Add the `font-faces` block shown above to the **root** of your style JSON (keep `glyphs` unchanged). |
+| 3 | (Optional) Call `map.setFontFaces(style.fontFaces)` after `style.load` if you build the style in JS. |
+| 4 | Reload the map – Chinese labels now use Noto Sans SC, Latin labels stay Roboto. |
+
+That’s all you need. 🎉 Happy mapping!",PASS,1.00,,All assertions passed,
