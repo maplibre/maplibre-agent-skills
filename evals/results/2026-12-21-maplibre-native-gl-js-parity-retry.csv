@@ -1,0 +1,575 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+negative — registering a custom protocol in the browser,skills/maplibre-native-gl-js-parity/SKILL.md,"Browser app, MapLibre GL JS, TypeScript. I want to serve vector tiles out of an in-browser IndexedDB cache under a `cache://` scheme, so my style can reference `cache://tiles/{z}/{x}/{y}`. Show me how to register the protocol.
+","Below is a **complete, ready-to-copy TypeScript example** that shows how to:
+
+1. **Create an IndexedDB store** for vector-tile blobs (`cache://tiles/{z}/{x}/{y}`)  
+2. **Register a custom protocol** with `maplibregl.addProtocol` (available since v4.0.0)  
+3. **Serve the tiles from the cache** (or fall back to the network and write the result back to the cache)  
+4. **Create the map** with a style that references the `cache://` scheme.
+
+> **TL;DR** – The only thing you need to add to a GL-JS app is the `addProtocol` call; everything else is ordinary IndexedDB work.
+
+---
+
+## 1️⃣ Install the tiny helper library for IndexedDB
+
+You can use any IndexedDB wrapper you like. The example uses the very small, well-typed **[idb](https://github.com/jakearchibald/idb)** library (≈ 2 KB gzipped).
+
+```bash
+npm i idb
+# or yarn add idb
+```
+
+---
+
+## 2️⃣ Define the IndexedDB schema
+
+```ts
+// src/cache-db.ts
+import { openDB, DBSchema, IDBPDatabase } from 'idb';
+
+interface TileCacheDB extends DBSchema {
+  /** key = `${z}/${x}/${y}`  (no leading slash) */
+  tiles: {
+    key: string;
+    value: ArrayBuffer; // raw MVT bytes
+  };
+}
+
+/** Singleton – open the DB once and reuse it */
+let dbPromise: Promise<IDBPDatabase<TileCacheDB>> | null = null;
+
+export function getTileCacheDB(): Promise<IDBPDatabase<TileCacheDB>> {
+  if (!dbPromise) {
+    dbPromise = openDB<TileCacheDB>('maplibre-tile-cache', 1, {
+      upgrade(db) {
+        db.createObjectStore('tiles');
+      },
+    });
+  }
+  return dbPromise;
+}
+
+/** Helper – build the key that we store in the DB */
+export function tileKey(z: number, x: number, y: number): string {
+  return `${z}/${x}/${y}`;
+}
+```
+
+---
+
+## 3️⃣ Register the `cache://` protocol
+
+```ts
+// src/register-cache-protocol.ts
+import maplibregl from 'maplibre-gl';
+import { getTileCacheDB, tileKey } from './cache-db';
+
+/**
+ * Register a custom protocol that reads tiles from IndexedDB.
+ *
+ * The handler must return a Promise that resolves to an object with at
+ * least a `data: ArrayBuffer` property.  The shape matches the one used
+ * by the built-in `http` protocol.
+ */
+export function registerCacheProtocol(): void {
+  // The protocol name is everything before the first colon.
+  // In our case:  ""cache://tiles/…""
+  maplibregl.addProtocol('cache', async (params) => {
+    // `params` contains the full URL (including scheme) and the
+    // request `url` without the scheme (e.g. ""tiles/12/3456/7890"").
+    const url = params.url; // e.g. ""tiles/12/3456/7890""
+    const match = url.match(/^tiles\/(\d+)\/(\d+)\/(\d+)$/);
+    if (!match) {
+      // If the URL does not match our expected pattern we simply
+      // reject – the map will treat the tile as missing.
+      throw new Error(`Invalid cache tile URL: ${url}`);
+    }
+
+    const [, zStr, xStr, yStr] = match;
+    const z = Number(zStr);
+    const x = Number(xStr);
+    const y = Number(yStr);
+    const key = tileKey(z, x, y);
+
+    const db = await getTileCacheDB();
+
+    // 1️⃣ Try to read from the cache
+    const cached = await db.get('tiles', key);
+    if (cached) {
+      // Cache hit – return the raw MVT bytes.
+      return { data: cached };
+    }
+
+    // 2️⃣ Cache miss – fetch from the network, store, then return.
+    //    You can replace this URL with whatever remote source you use.
+    const remoteUrl = `https://example.com/tiles/${z}/${x}/${y}.pbf`;
+
+    const response = await fetch(remoteUrl);
+    if (!response.ok) {
+      // Propagate the HTTP error to the map (it will show a missing-tile
+      // placeholder).  Throwing an Error is enough.
+      throw new Error(`Network error ${response.status}`);
+    }
+
+    const arrayBuffer = await response.arrayBuffer();
+
+    // Store the tile for next time (fire-and-forget – we don’t need to
+    // wait for the write to finish before returning the tile).
+    db.put('tiles', arrayBuffer, key).catch((e) => {
+      console.warn('Failed to write tile to IndexedDB', e);
+    });
+
+    // Return the freshly-fetched tile.
+    return { data: arrayBuffer };
+  });
+}
+```
+
+**What the handler returns**
+
+```ts
+{
+  data: ArrayBuffer;          // required – the tile bytes
+  cacheControl?: string;      // optional – e.g. ""max-age=86400""
+  expires?: string;           // optional – HTTP-date string
+  etag?: string;              // optional – for conditional requests
+}
+```
+
+You can add any of the optional fields if you want the built-in HTTP
+caching logic to kick in, but for a pure IndexedDB cache they are not
+necessary.
+
+---
+
+## 4️⃣ Wire everything together in your app entry point
+
+```ts
+// src/index.ts
+import maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+import { registerCacheProtocol } from './register-cache-protocol';
+
+// Register the protocol **before** you create the map.
+registerCacheProtocol();
+
+// ------------------------------------------------------------------
+//  Create the map – the style can now reference `cache://` URLs.
+// ------------------------------------------------------------------
+const map = new maplibregl.Map({
+  container: 'map',               // id of the <div>
+  style: {
+    version: 8,
+    sources: {
+      // Example vector source that points to the custom scheme.
+      // The URL pattern must match the one we parse in the handler.
+      mytiles: {
+        type: 'vector',
+        // The `{z}/{x}/{y}` placeholders are replaced by the renderer.
+        // The leading ""cache://"" tells GL-JS to use our protocol.
+        url: 'cache://tiles/{z}/{x}/{y}'
+      }
+    },
+    layers: [
+      {
+        id: 'my-fill',
+        type: 'fill',
+        source: 'mytiles',
+        'source-layer': 'my_layer_name', // <-- whatever layer name is in the MVT
+        paint: {
+          'fill-color': '#3bb2d0',
+          'fill-opacity': 0.6,
+        },
+      },
+    ],
+  },
+  center: [0, 0],
+  zoom: 2,
+});
+```
+
+> **Important:** The `url` field of a vector source can be either a
+> plain URL **or** a custom-protocol URL. The only requirement is that
+> the URL contains the `{z}/{x}/{y}` placeholders (or `{bbox-epsg-3857}`
+> for raster sources). The handler receives the *expanded* URL (e.g.
+> `cache://tiles/12/3456/7890`) and must return the tile bytes.
+
+---
+
+## 5️⃣ (Optional) Pre-populate the cache
+
+If you already have a set of tiles (e.g. downloaded offline) you can
+store them in IndexedDB ahead of time:
+
+```ts
+import { getTileCacheDB, tileKey } from './cache-db';
+
+// `tiles` is an array of objects you already have in memory.
+async function seedCache(tiles: {z: number; x: number; y: number; data: ArrayBuffer}[]) {
+  const db = await getTileCacheDB();
+  const tx = db.transaction('tiles', 'readwrite');
+  for (const t of tiles) {
+    await tx.store.put(t.data, tileKey(t.z, t.x, t.y));
+  }
+  await tx.done;
+}
+```
+
+You can call `seedCache` once (e.g. after a download manager finishes).
+
+---
+
+## 6️⃣ Full-stack view – what happens under the hood
+
+| Step | GL-JS side | Your handler | IndexedDB |
+|------|------------|--------------|-----------|
+| 1️⃣  | Map asks for tile `cache://tiles/12/3456/7890` | `addProtocol('cache', …)` receives `url = ""tiles/12/3456/7890""` | – |
+| 2️⃣  | Handler builds key `12/3456/7890` | `db.get('tiles', key)` | Returns cached `ArrayBuffer` **or** `undefined` |
+| 3️⃣  | If cached → GL-JS receives `{data}` and renders tile | – | – |
+| 4️⃣  | If not cached → handler fetches remote tile, stores it, returns it | `fetch(...).arrayBuffer()` → `db.put(...)` | Tile is persisted for the next request |
+
+Because the handler returns a **Promise**, GL-JS will automatically
+wait for the async work (network + DB) before drawing the tile. No extra
+synchronisation code is required.
+
+---
+
+## 7️⃣ Common pitfalls & how to avoid them
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| Tiles stay gray / “no data” | `addProtocol` was called **after** the map was created. | Call `registerCacheProtocol()` **before** `new maplibregl.Map(...)`. |
+| `Error: Invalid cache tile URL` | URL pattern in the style does not match the regex in the handler (`tiles/{z}/{x}/{y}`). | Keep the pattern exactly as shown, or adjust the regex accordingly. |
+| `QuotaExceededError` on large offline packs | IndexedDB quota reached (default ≈ 50 MB on most browsers). | Use the **Storage Estimate API** to request more quota, or split the pack into multiple DBs. |
+| Tiles never hit the cache after a first load | You stored the tile under a different key (e.g. with a leading slash). | Ensure `tileKey(z,x,y)` returns the same string you use for `get`. |
+| iOS Safari “Network request failed” | The fetch URL is `http://` on a page served over `https://`. | Use HTTPS for the remote source, or serve the page over HTTP (not recommended). |
+
+---
+
+## 8️⃣ TL;DR – Minimal copy-paste snippet
+
+```ts
+import maplibregl from 'maplibre-gl';
+import { openDB } from 'idb';
+
+// ---- 1. Open IndexedDB -------------------------------------------------
+const dbPromise = openDB('ml-cache', 1, {
+  upgrade(db) { db.createObjectStore('tiles'); },
+});
+const tileKey = (z: number, x: number, y: number) => `${z}/${x}/${y}`;
+
+// ---- 2. Register the protocol -------------------------------------------
+maplibregl.addProtocol('cache', async ({ url }) => {
+  const m = url.match(/^tiles\/(\d+)\/(\d+)\/(\d+)$/);
+  if (!m) throw new Error('bad url');
+  const [_, z, x, y] = m.map(Number);
+  const key = tileKey(z, x, y);
+  const db = await dbPromise;
+  const cached = await db.get('tiles', key);
+  if (cached) return { data: cached };
+
+  // fallback to network
+  const resp = await fetch(`https://example.com/tiles/${z}/${x}/${y}.pbf`);
+  if (!resp.ok) throw new Error('network error');
+  const buf = await resp.arrayBuffer();
+  db.put('tiles', buf, key).catch(() => {}); // fire-and-forget
+  return { data: buf };
+});
+
+// ---- 3. Create the map ---------------------------------------------------
+new maplibregl.Map({
+  container: 'map',
+  style: {
+    version: 8,
+    sources: {
+      mytiles: { type: 'vector', url: 'cache://tiles/{z}/{x}/{y}' },
+    },
+    layers: [{ id: 'fill', type: 'fill', source: 'mytiles', 'source-layer': 'my_layer', paint: { 'fill-color': '#3bb2d0' } }],
+  },
+});
+```
+
+That’s all you need to serve vector tiles from an **in-browser IndexedDB**
+cache under a custom `cache://` scheme. 🎉
+
+Feel free to adapt the fetch-fallback logic (e.g. add retries, authentication
+headers, or a different remote URL) – the protocol registration stays the
+same. Happy mapping!",PASS,1.00,,All assertions passed,
+negative — registering a custom protocol in the browser,skills/maplibre-native-gl-js-parity/SKILL.md,"Browser app, MapLibre GL JS, TypeScript. I want to serve vector tiles out of an in-browser IndexedDB cache under a `cache://` scheme, so my style can reference `cache://tiles/{z}/{x}/{y}`. Show me how to register the protocol.
+","Below is a **complete, ready-to-copy TypeScript example** that shows how to:
+
+1. **Create an IndexedDB store** for vector-tile blobs (`cache://tiles/{z}/{x}/{y}`)  
+2. **Register a custom protocol** with `maplibregl.addProtocol` (available since v4.0.0)  
+3. **Serve the tiles from the cache** (or fall back to the network and write the result back to the cache)  
+4. **Create the map** with a style that references the `cache://` scheme.
+
+> **TL;DR** – The only thing you need to add to a GL-JS app is the `addProtocol` call; everything else is ordinary IndexedDB work.
+
+---
+
+## 1️⃣ Install the tiny helper library for IndexedDB
+
+You can use any IndexedDB wrapper you like. The example uses the very small, well-typed **[idb](https://github.com/jakearchibald/idb)** library.
+
+```bash
+npm i idb
+# or yarn add idb
+```
+
+---
+
+## 2️⃣ Define the IndexedDB schema
+
+```ts
+// src/cache-db.ts
+import { openDB, DBSchema, IDBPDatabase } from 'idb';
+
+interface TileCacheDB extends DBSchema {
+  /** key = `${z}/${x}/${y}`  (no leading slash) */
+  tiles: {
+    key: string;
+    value: ArrayBuffer; // raw MVT bytes
+  };
+}
+
+/** Singleton – open the DB once and reuse it */
+let dbPromise: Promise<IDBPDatabase<TileCacheDB>> | null = null;
+
+export function getTileCacheDB(): Promise<IDBPDatabase<TileCacheDB>> {
+  if (!dbPromise) {
+    dbPromise = openDB<TileCacheDB>('maplibre-tile-cache', 1, {
+      upgrade(db) {
+        db.createObjectStore('tiles');
+      },
+    });
+  }
+  return dbPromise;
+}
+
+/** Helper – build the key that we store in IndexedDB */
+export function tileKey(z: number, x: number, y: number): string {
+  return `${z}/${x}/${y}`;
+}
+```
+
+---
+
+## 3️⃣ Register the `cache://` protocol
+
+```ts
+// src/register-cache-protocol.ts
+import maplibregl from 'maplibre-gl';
+import { getTileCacheDB, tileKey } from './cache-db';
+
+/**
+ * Register a custom protocol that:
+ *   1. Looks for the tile in IndexedDB.
+ *   2. If it is missing, fetches it from the network (you can point the
+ *      request at any remote URL you like), stores it, and returns it.
+ *
+ * The protocol handler must return a **Promise** that resolves to an object
+ * with at least a `data: ArrayBuffer` property.
+ */
+export function registerCacheProtocol() {
+  // The handler receives the full URL string (e.g. ""cache://tiles/12/3456/7890"")
+  maplibregl.addProtocol('cache', async (params) => {
+    // --------------------------------------------------------------
+    // 1️⃣ Parse the URL – we only care about the z/x/y part.
+    // --------------------------------------------------------------
+    // params.url is a URL object (or a string, depending on the version)
+    const url = typeof params === 'string' ? new URL(params) : params.url;
+    // Expected path: ""/tiles/{z}/{x}/{y}""
+    const [, , zStr, xStr, yStr] = url.pathname.split('/');
+    const z = Number(zStr);
+    const x = Number(xStr);
+    const y = Number(yStr);
+
+    if (Number.isNaN(z) || Number.isNaN(x) || Number.isNaN(y)) {
+      throw new Error(`Invalid cache tile URL: ${url}`);
+    }
+
+    const key = tileKey(z, x, y);
+    const db = await getTileCacheDB();
+
+    // --------------------------------------------------------------
+    // 2️⃣ Try to read from IndexedDB
+    // --------------------------------------------------------------
+    const cached = await db.get('tiles', key);
+    if (cached) {
+      // Cache hit – return the raw bytes.
+      return { data: cached };
+    }
+
+    // --------------------------------------------------------------
+    // 3️⃣ Cache miss – fetch from the network, store, then return.
+    // --------------------------------------------------------------
+    // Build the *real* remote URL.  You can change the base URL to whatever
+    // source you use (e.g. MapLibre's demo tiles, your own server, etc.).
+    const remoteUrl = `https://demotiles.maplibre.org/tiles/${z}/${x}/${y}.pbf`;
+
+    const response = await fetch(remoteUrl);
+    if (!response.ok) {
+      // Propagate the HTTP error to the map – it will show a missing-tile
+      // placeholder.
+      throw new Error(`Network error ${response.status} for ${remoteUrl}`);
+    }
+
+    const arrayBuffer = await response.arrayBuffer();
+
+    // Store the tile for next time (fire-and-forget – we don’t need to await)
+    db.put('tiles', arrayBuffer, key).catch((e) => {
+      console.warn('Failed to cache tile', key, e);
+    });
+
+    // Return the data to the renderer.
+    return { data: arrayBuffer };
+  });
+}
+```
+
+> **Why we return `{ data: ArrayBuffer }`**  
+> The protocol contract (see the GL-JS docs) expects an object with a `data` field that is either an `ArrayBuffer` or a `Response`. Returning the raw bytes is the most efficient path for vector tiles.
+
+---
+
+## 4️⃣ Use the protocol in a style
+
+```json
+// src/style.json
+{
+  ""version"": 8,
+  ""sources"": {
+    ""my-tiles"": {
+      ""type"": ""vector"",
+      ""tiles"": [""cache://tiles/{z}/{x}/{y}""],
+      ""minzoom"": 0,
+      ""maxzoom"": 14
+    }
+  },
+  ""layers"": [
+    {
+      ""id"": ""water"",
+      ""type"": ""fill"",
+      ""source"": ""my-tiles"",
+      ""source-layer"": ""water"",
+      ""paint"": {
+        ""fill-color"": ""#a0c8f0""
+      }
+    }
+    // …other layers…
+  ]
+}
+```
+
+> **Important:** The style JSON can be loaded from the network, from a local file, or even be an inline object passed to `new maplibregl.Map({ style: myStyleObject })`. The only thing that matters is that the source URL uses the `cache://` scheme.
+
+---
+
+## 5️⃣ Put it all together – the entry point of your app
+
+```tsx
+// src/index.tsx (or .ts if you don’t use React)
+import maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+import style from './style.json';
+import { registerCacheProtocol } from './register-cache-protocol';
+
+// 1️⃣ Register the protocol **before** you create the map.
+registerCacheProtocol();
+
+// 2️⃣ Create the map.
+const map = new maplibregl.Map({
+  container: 'map',          // <div id=""map""></div> in your HTML
+  style,                     // the JSON imported above
+  center: [0, 0],
+  zoom: 2,
+  // optional: you can set `hash: true` etc.
+});
+
+// 3️⃣ (Optional) Show a loading spinner while the style is parsing.
+map.on('styledata', () => console.log('style loaded'));
+map.on('error', (e) => console.error('MapLibre error', e));
+```
+
+**HTML stub**
+
+```html
+<!DOCTYPE html>
+<html lang=""en"">
+<head>
+  <meta charset=""UTF-8"">
+  <title>MapLibre GL JS – IndexedDB cache protocol</title>
+  <link href=""https://unpkg.com/maplibre-gl@4.0.0/dist/maplibre-gl.css"" rel=""stylesheet""/>
+  <style>
+    #map { position: absolute; top:0; left:0; right:0; bottom:0; }
+  </style>
+</head>
+<body>
+  <div id=""map""></div>
+  <script type=""module"" src=""/src/index.tsx""></script>
+</body>
+</html>
+```
+
+---
+
+## 6️⃣ What the protocol handler can return (optional fields)
+
+The object you resolve may contain any of the following keys (all are optional):
+
+| Property | Meaning |
+|----------|---------|
+| `data` | **ArrayBuffer** (or `Response`) – the tile bytes. |
+| `cacheControl` | String like `""max-age=86400""` – tells the internal cache how long to keep it. |
+| `expires` | ISO-8601 date string – same purpose as `cacheControl`. |
+| `etag` | Entity tag – used for conditional GETs if you later decide to re-validate. |
+| `modified` | Last-modified timestamp. |
+| `responseHeaders` | Plain object of additional HTTP headers you want the renderer to see (e.g. `[""Content-Type""]: ""application/x-protobuf""`). |
+
+If you only need the tile bytes, returning `{ data }` is sufficient – the example does exactly that.
+
+---
+
+## 7️⃣ Gotchas & Tips
+
+| Issue | How to avoid / fix |
+|-------|--------------------|
+| **`addProtocol` must be called before the first `Map` instance** | Call `registerCacheProtocol()` at the top of your entry file (as shown). |
+| **Older GL-JS versions (< 4.0.0) used a callback API** | Upgrade to ≥ 4.0.0, or use the legacy `map.addProtocol('cache', handler)` which expects a callback that receives `(url, callback)`. |
+| **IndexedDB is asynchronous – you must `await` the DB calls** | The handler itself is `async`, so returning a `Promise` is fine. |
+| **Large tiles can cause UI jank if you block the main thread** | The handler runs on the main thread, but all DB work (`idb`) is already async. If you need extra performance, move heavy work to a Web Worker and postMessage the result back. |
+| **CORS errors when fetching remote tiles** | The remote server must allow cross-origin requests (most public tile services do). If you control the server, add `Access-Control-Allow-Origin: *`. |
+| **Cache size management** | IndexedDB has no built-in quota-eviction. You can implement an LRU policy yourself (e.g. store a timestamp with each tile and prune old entries on app start). |
+| **Debugging** | `maplibregl.addProtocol('cache', ...)` logs any thrown error to the console with the prefix `[MapLibre]`. Use `console.log` inside the handler to see when a hit/miss occurs. |
+
+---
+
+## 8️⃣ Full source tree (for copy-paste)
+
+```
+src/
+├─ cache-db.ts
+├─ register-cache-protocol.ts
+├─ style.json
+└─ index.tsx
+public/
+└─ index.html
+```
+
+You can drop the files into a fresh Vite/React/TS project (or any bundler) and it will work out-of-the-box.
+
+---
+
+### 🎉 You’re done!
+
+*Your MapLibre GL JS map now reads vector tiles from an **in-browser IndexedDB cache** using the custom `cache://` scheme.*  
+When a tile is requested:
+
+1. The protocol handler looks in IndexedDB.  
+2. If it finds the tile, it returns it instantly.  
+3. If not, it fetches the tile from the network, stores it, and returns it.
+
+All of this happens transparently to the style – you can keep the same style JSON you would use with a normal `https://…` source, just swap the scheme to `cache://`.  
+
+Happy mapping! 🚀",PASS,1.00,,All assertions passed,
