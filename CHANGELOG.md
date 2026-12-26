@@ -8,6 +8,7 @@ Notable changes to this repo's skills and tooling. Loosely follows [Keep a Chang
 
 ### Fixed
 
+- `maplibre-cartography`: opens its advice on icons over imagery with changing the fill to a saturated hue the imagery does not own, since answers kept the icons green and relied on a halo ([#244](https://github.com/maplibre/maplibre-agent-skills/pull/244))
 - `maplibre-pmtiles-patterns`: names `martin cp`, which replaced `martin-cp` in Martin 2.0, among the tools that output MBTiles ([#239](https://github.com/maplibre/maplibre-agent-skills/pull/239))
 - `maplibre-mapbox-migration`: recommends Terra Draw over `@mapbox/mapbox-gl-draw` and lists what breaks when draw is kept as is, since answers offered a MapLibre draw package that does not exist ([#232](https://github.com/maplibre/maplibre-agent-skills/pull/232))
 
