@@ -23,6 +23,10 @@ Just tell us what happened.
 
 <!-- Docs link, GitHub issue, Stack Overflow, your own working code. -->
 
+**Can you share a [maplibregl-recorder](https://github.com/HarelM/maplibregl-recorder) export?** (optional)
+
+<!-- Before posting publicly, read the exported HTML and remove any secrets. Check tile URLs for API keys and recorded callbacks for private code or tokens. Attach the cleaned .html file here. -->
+
 **Anything else?**
 
 <!-- Version numbers, framework (React, Vue, RN…), or "not sure, just felt wrong". -->
