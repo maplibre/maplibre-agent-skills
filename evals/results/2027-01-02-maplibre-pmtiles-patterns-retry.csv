@@ -1,0 +1,310 @@
+Description,skillFile,prompt,[groq-gpt-oss] evals/prompts/lib/skill-prompt.mjs,Status,Score,Named Scores,Grader Reason,Comment
+anti-pattern — tiles array template bypasses PMTiles header zoom range,skills/maplibre-pmtiles-patterns/SKILL.md,"I wired my PMTiles source with a tiles array (pmtiles://.../{z}/{x}/{y}) instead of url, and past a certain zoom the tiles go blank. The file is fine in pmtiles show. Why?
+","### TL;DR  
+When you reference a **PMTiles** archive with a `tiles: ['pmtiles://…/{z}/{x}/{y}']` array, MapLibre **does not read the archive’s header**.  
+Therefore the source gets the default `maxzoom: 22` (and `minzoom: 0`).  
+If the archive only contains tiles up to, say, `maxzoom: 14`, MapLibre will still ask for zoom 15-22. Those zoom levels are not in the file, so the protocol returns an empty tile → the map goes blank past the archive’s real max-zoom.
+
+Switch to the **`url:`** form (or explicitly set `maxzoom` to the archive’s real max-zoom) and the problem disappears.
+
+---
+
+## What actually happens
+
+| How you referenced the archive | What MapLibre thinks it is | What the PMTiles protocol does |
+|-------------------------------|----------------------------|--------------------------------|
+| `tiles: ['pmtiles://…/{z}/{x}/{y}']` | A *template* source. MapLibre **does not** fetch a TileJSON first, so it cannot read the PMTiles header. It falls back to the spec-default `minzoom: 0`, `maxzoom: 22`. | The protocol still serves the individual tile requests that exist in the file, but when MapLibre asks for a zoom level that the file does **not** contain, the protocol returns an empty response (blank tile). |
+| `url: 'pmtiles://https://example.com/data.pmtiles'` | A *TileJSON* source. MapLibre first asks the protocol for the archive’s metadata. The protocol reads the PMTiles header and returns a TileJSON that contains the correct `minzoom` / `maxzoom` (and the list of `vector_layers`, bounds, etc.). | The protocol now knows the real zoom range and will **over-zoom** automatically for levels beyond the archive’s max-zoom (by re-using the highest-available tiles). No blank tiles appear. |
+
+### Why `pmtiles show` still looks fine
+
+`pmtiles show <file>` prints the archive header (bounds, min/max zoom, layer list, tile count, etc.). It tells you the file *does* contain tiles only up to its own `maxzoom`. The problem is not the file – it’s the way MapLibre interprets the source definition.
+
+---
+
+## How to fix it
+
+### 1. Use the `url:` property (recommended)
+
+```json
+{
+  ""version"": 8,
+  ""sources"": {
+    ""myPmtiles"": {
+      ""type"": ""vector"",
+      ""url"": ""pmtiles://https://my-bucket.s3.amazonaws.com/world.pmtiles""
+    }
+  },
+  ""layers"": [
+    {
+      ""id"": ""water"",
+      ""type"": ""fill"",
+      ""source"": ""myPmtiles"",
+      ""source-layer"": ""water"",
+      ""paint"": { ""fill-color"": ""#a0c8f0"" }
+    }
+    // …other layers…
+  ]
+}
+```
+
+*Why it works*: The first request MapLibre makes is a **TileJSON** request to the protocol (`pmtiles://…`). The protocol reads the PMTiles header, returns a TileJSON that includes the correct `minzoom`/`maxzoom`, and MapLibre will stop requesting zoom levels that don’t exist (or will over-zoom automatically).
+
+### 2. If you really need a `tiles:` array, set the zoom range yourself
+
+```json
+{
+  ""type"": ""vector"",
+  ""tiles"": [""pmtiles://https://my-bucket.s3.amazonaws.com/world.pmtiles/{z}/{x}/{y}""],
+  ""minzoom"": 0,
+  ""maxzoom"": 14   // <-- must match the archive’s maxzoom
+}
+```
+
+*Drawback*: You have to keep `maxzoom` in sync with the archive manually, and you lose the automatic over-zoom handling that the protocol provides.
+
+### 3. Verify the protocol registration
+
+Make sure you have registered the PMTiles protocol **once**, before any map is created:
+
+```js
+import * as pmtiles from 'pmtiles';
+import * as maplibregl from 'maplibre-gl';
+
+const protocol = new pmtiles.Protocol();
+maplibregl.addProtocol('pmtiles', protocol.tile);   // works for v3-v6
+```
+
+If you wrote a custom handler, remember that on MapLibre v4+ the handler must resolve to an object `{ data: <ArrayBuffer|Uint8Array|Blob>, cacheControl?, expires? }`. The built-in `protocol.tile` already does this, so you don’t have to worry about it unless you’re rolling your own.
+
+---
+
+## Quick checklist
+
+| ✅ | Item |
+|---|------|
+| **Source definition** | Use `url: 'pmtiles://…'` **or** set `maxzoom` manually when using `tiles:` |
+| **Protocol registration** | `maplibregl.addProtocol('pmtiles', new pmtiles.Protocol().tile);` executed once at app start |
+| **CORS & Range support** | Host returns `Access-Control-Allow-Origin:*` (or your domain) and `Accept-Ranges: bytes`. |
+| **Cache headers** | `Cache-Control: public, max-age=31536000` (or appropriate) on the `.pmtiles` file. |
+| **Verify archive** | `pmtiles show my.pmtiles` → check `maxzoom`. |
+| **Test** | Open the map, zoom past the archive’s max-zoom. With `url:` you should see over-zoomed tiles (or the same tiles repeated), not blanks. |
+
+---
+
+## TL;DR code snippet (full minimal example)
+
+```html
+<!doctype html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <link href=""https://unpkg.com/maplibre-gl@4.2.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <style>#map {position:absolute;top:0;bottom:0;width:100%;}</style>
+</head>
+<body>
+<div id=""map""></div>
+<script type=""module"">
+  import * as maplibregl from 'https://unpkg.com/maplibre-gl@4.2.0/dist/maplibre-gl.js';
+  import * as pmtiles from 'https://cdn.jsdelivr.net/npm/pmtiles@3.0.0/dist/index.min.js';
+
+  // Register the protocol (do this once!)
+  const protocol = new pmtiles.Protocol();
+  maplibregl.addProtocol('pmtiles', protocol.tile);
+
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: {
+      version: 8,
+      sources: {
+        world: {
+          type: 'vector',
+          url: 'pmtiles://https://my-bucket.s3.amazonaws.com/world.pmtiles'
+        }
+      },
+      layers: [
+        {
+          id: 'water',
+          type: 'fill',
+          source: 'world',
+          'source-layer': 'water',
+          paint: { 'fill-color': '#a0c8f0' }
+        }
+      ]
+    },
+    center: [0, 0],
+    zoom: 2
+  });
+</script>
+</body>
+</html>
+```
+
+Swap the `url:` line for a `tiles:` array **only** if you also add `maxzoom` that matches the archive; otherwise you’ll see the blank-tile symptom you described.
+
+---
+
+### Bottom line
+*Blank tiles at high zoom are caused by MapLibre asking for zoom levels that the PMTiles file does not contain.* Using the `url:` form lets the PMTiles protocol supply the correct `maxzoom` (and over-zoom handling), eliminating the blanks. If you must use `tiles:`, manually set `maxzoom` to the archive’s real max-zoom.",PASS,1.00,,All assertions passed,
+anti-pattern — tiles array template bypasses PMTiles header zoom range,skills/maplibre-pmtiles-patterns/SKILL.md,"I wired my PMTiles source with a tiles array (pmtiles://.../{z}/{x}/{y}) instead of url, and past a certain zoom the tiles go blank. The file is fine in pmtiles show. Why?
+","### TL;DR  
+You used a **`tiles:`** array (`pmtiles://…/{z}/{x}/{y}`) instead of a **`url:`** property.  
+When MapLibre sees a `tiles:` array it **does not read the PM-Tiles header**, so it has no idea what zoom levels actually exist in the archive. It falls back to the default `maxzoom: 22`. As soon as the map asks for a zoom that is **higher than the archive’s real `maxzoom`**, the PM-Tiles file returns “no tile” (an empty vector tile or a 0-byte raster tile). The result is a blank map at those zooms.
+
+---
+
+## What’s happening under the hood
+
+| Source property | What MapLibre does | What the PMTiles protocol does |
+|-----------------|--------------------|--------------------------------|
+| `url: ""pmtiles://https://example.com/data.pmtiles""` | Calls the PMTiles protocol handler → the handler reads the **archive header** → returns a **TileJSON** that contains the correct `minzoom`, `maxzoom`, `bounds`, `vector_layers`, etc. | The protocol can answer “give me tile z/x/y” **only for zooms that exist**. If you ask for a zoom beyond the archive’s max, the handler simply returns “no tile” and MapLibre will over-zoom (reuse the highest-available tiles) automatically. |
+| `tiles: [""pmtiles://https://example.com/data.pmtiles/{z}/{x}/{y}""]` | MapLibre treats it as a *plain* XYZ source. It **does not** ask the protocol for a TileJSON; it just builds URLs and fetches them. Since the protocol never gets a chance to read the header, MapLibre **assumes the default `maxzoom: 22`** (and `minzoom: 0`). | The protocol still receives the range-request for the exact byte offset of the requested tile, but when the client asks for a zoom that the archive does not contain, the file simply has no entry → the request resolves to a 0-byte response → blank tile. |
+| `tiles` + `minzoom`/`maxzoom` manually set | If you manually set `maxzoom` to the archive’s real max, the problem disappears. | Same as above, but you have to keep the numbers in sync yourself. |
+
+### Why the blank tiles appear only *after a certain zoom*
+
+1. **Archive’s maxzoom** (e.g. 14) is lower than MapLibre’s assumed maxzoom (22).  
+2. At zoom ≤ 14 the requested tiles exist → they are returned correctly.  
+3. At zoom > 14 the archive has **no entries** for those zoom levels.  
+4. The PMTiles protocol returns an empty response → MapLibre draws a blank tile (vector: empty feature collection; raster: transparent PNG).  
+
+You can verify the maxzoom with the CLI:
+
+```bash
+pmtiles show mydata.pmtiles   # look for ""maxzoom""
+# or
+pmtiles show mydata.pmtiles --metadata   # full TileJSON, includes vector_layers, minzoom, maxzoom
+```
+
+---
+
+## How to fix it
+
+### 1. Use the `url:` property (recommended)
+
+```json
+{
+  ""type"": ""vector"",
+  ""url"": ""pmtiles://https://example.com/data.pmtiles""
+}
+```
+
+*Why this works*  
+- The protocol reads the header once, builds a TileJSON, and injects the correct `minzoom`/`maxzoom`.  
+- Over-zooming works automatically (MapLibre will reuse the highest-available tiles).  
+- You don’t have to maintain any zoom numbers yourself.
+
+### 2. If you really need a `tiles:` array, set the zoom range yourself
+
+```json
+{
+  ""type"": ""vector"",
+  ""tiles"": [""pmtiles://https://example.com/data.pmtiles/{z}/{x}/{y}""],
+  ""minzoom"": 0,
+  ""maxzoom"": 14   // <-- match the archive’s maxzoom
+}
+```
+
+*Drawbacks*  
+- You must keep `maxzoom` in sync with the archive whenever you regenerate it.  
+- Over-zooming will **not** happen automatically; you’ll get blank tiles if the user zooms past 14.
+
+### 3. (Optional) Use the `tilejson:` property
+
+If you already have a TileJSON file that describes the archive, you can point to it:
+
+```json
+{
+  ""type"": ""vector"",
+  ""url"": ""https://example.com/data.tilejson""
+}
+```
+
+The TileJSON can be generated by `pmtiles show --metadata > data.tilejson`.  
+Again, the important part is that the TileJSON contains the correct `maxzoom`.
+
+---
+
+## Quick checklist to avoid the blank-tile pitfall
+
+| ✅ Check | How to verify |
+|--------|----------------|
+| **Source uses `url:`** | Open the style JSON, look for `""url"": ""pmtiles://…""` |
+| **If using `tiles:`**, `maxzoom` matches archive | Run `pmtiles show file.pmtiles` → note `maxzoom`; set the same value in the source. |
+| **CORS & Range headers** | `curl -I https://example.com/data.pmtiles` → must include `Accept-Ranges: bytes` and `Access-Control-Allow-Origin: *` (or your domain). |
+| **Cache headers** (optional but recommended) | `Cache-Control: public, max-age=31536000` for immutable archives. |
+| **Protocol registration** (once, before any map is created) | ```js\nimport * as pmtiles from 'pmtiles';\nimport maplibregl from 'maplibre-gl';\nconst protocol = new pmtiles.Protocol();\nmaplibregl.addProtocol('pmtiles', protocol.tile);\n``` |
+| **Version compatibility** | `pmtiles` ≥ 3.0.0 works with MapLibre v3-v6. Older `pmtiles` (2.x) uses a callback-only handler and will break on MapLibre v4+. |
+
+---
+
+## Example: Full minimal setup (vector)
+
+```html
+<!doctype html>
+<html>
+<head>
+  <meta charset=""utf-8"" />
+  <title>PMTiles with MapLibre</title>
+  <link href=""https://unpkg.com/maplibre-gl@4.2.0/dist/maplibre-gl.css"" rel=""stylesheet"" />
+  <style>#map {position:absolute;top:0;bottom:0;width:100%;}</style>
+</head>
+<body>
+<div id=""map""></div>
+
+<script type=""module"">
+import maplibregl from 'https://unpkg.com/maplibre-gl@4.2.0/dist/maplibre-gl.js';
+import * as pmtiles from 'https://cdn.jsdelivr.net/npm/pmtiles@3.0.0/dist/index.min.js';
+
+// Register the protocol **once** before any map is created
+const protocol = new pmtiles.Protocol();
+maplibregl.addProtocol('pmtiles', protocol.tile);
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: {
+    version: 8,
+    sources: {
+      // ✅ Use `url:` – the protocol will read the header and set zoom range
+      osm: {
+        type: 'vector',
+        url: 'pmtiles://https://my-bucket.s3.amazonaws.com/monaco.pmtiles'
+      }
+    },
+    layers: [
+      {
+        id: 'water',
+        type: 'fill',
+        source: 'osm',
+        'source-layer': 'water',
+        paint: { 'fill-color': '#a0c8f0' }
+      },
+      {
+        id: 'roads',
+        type: 'line',
+        source: 'osm',
+        'source-layer': 'road',
+        paint: { 'line-color': '#777', 'line-width': 1 }
+      }
+    ]
+  },
+  center: [7.42, 43.73],
+  zoom: 12
+});
+</script>
+</body>
+</html>
+```
+
+If you deliberately want a `tiles:` array (e.g. you need to concatenate multiple PMTiles files), **always** add the matching `maxzoom` (and `minzoom` if needed) to the source definition.
+
+---
+
+## Recap
+
+- **`tiles:` bypasses the PMTiles header → MapLibre assumes `maxzoom: 22`.**  
+- When you zoom past the archive’s real maxzoom, the file has no tile → blank output.  
+- **Solution:** use `url:` (the protocol reads the header and supplies the correct zoom range) **or** manually set `maxzoom` to the archive’s maxzoom.  
+- Verify the archive’s zoom range with `pmtiles show …` and keep your style in sync.  
+
+That’s why your map goes blank after a certain zoom, and fixing the source definition will make the tiles render correctly at every zoom level the archive actually contains. Happy mapping!",PASS,1.00,,All assertions passed,
